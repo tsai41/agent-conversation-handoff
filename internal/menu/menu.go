@@ -79,11 +79,34 @@ const (
 	crumbTarget   = "目標帳號"
 	crumbAccounts = "帳號設定"
 	crumbSetup    = "初次設定"
-	crumbUsage    = "查看用量"
+	// crumbSetupShare is the one step of 初次設定 that runs after the
+	// registry is saved, so ESC there keeps the settings instead of
+	// cancelling the setup.
+	crumbSetupShare = "共用設定"
+	// quickRoot heads the pickers of `ach h`, which runs outside the menu:
+	// there is no 主選單 to step back to.
+	quickRoot  = "快速接手"
+	crumbUsage = "查看用量"
 )
 
 func breadcrumb(segments ...string) string {
 	return strings.Join(append([]string{rootCrumb}, segments...), " > ")
+}
+
+// displayPath shortens a path under $HOME to ~/... for the screen only;
+// the registry always keeps the full path.
+func displayPath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == home {
+		return "~"
+	}
+	if rest, ok := strings.CutPrefix(path, home+string(os.PathSeparator)); ok {
+		return "~/" + rest
+	}
+	return path
 }
 
 func sourceAccountCrumb(label string) string {
@@ -159,8 +182,10 @@ const (
 // level everywhere else.
 func escHint(crumbs string) string {
 	switch {
-	case crumbs == breadcrumb():
+	case crumbs == breadcrumb(), strings.HasPrefix(crumbs, quickRoot):
 		return "ESC 離開"
+	case crumbs == breadcrumb(crumbSetup, crumbSetupShare):
+		return "ESC 保留各自的設定"
 	case strings.HasPrefix(crumbs, breadcrumb(crumbSetup)):
 		return "ESC 取消初次設定"
 	default:
@@ -523,7 +548,7 @@ func QuickHandoff(registryPath, fragment, project string) error {
 			}
 			byPath[h.match.Path] = h
 		}
-		path, pickErr := pickSessionRow(candidates, breadcrumb(crumbHandoff), "多筆符合，選擇要接手的對話：")
+		path, pickErr := pickSessionRow(candidates, quickRoot, "多筆符合，選擇要接手的對話：")
 		if pickErr != nil {
 			return pickErr
 		}
@@ -546,7 +571,7 @@ func chooseCodexTarget(r registry.Registry, labels map[string]string) (string, e
 	if len(candidates) == 1 {
 		return candidates[0].Key, nil
 	}
-	return pickKey(candidates, breadcrumb(crumbHandoff), "選擇目標 Codex 帳號：", true)
+	return pickKey(candidates, quickRoot, "選擇目標 Codex 帳號：", true)
 }
 
 // manualIDHandoff resolves a conversation id typed by the user against every
@@ -664,7 +689,7 @@ func bootstrapRegistry(registryPath string) error {
 	for _, candidate := range candidates {
 		providerName := registry.ProviderNames[candidate.Provider]
 		choice, err := pickKey([]kv{
-			{"import", fmt.Sprintf("匯入 %s：%s", providerName, candidate.Home)},
+			{"import", fmt.Sprintf("匯入 %s：%s", providerName, displayPath(candidate.Home))},
 			{"skip", "略過這個目錄"},
 		}, crumbs, "偵測到既有帳號目錄：", true)
 		if err != nil {
@@ -683,15 +708,45 @@ func bootstrapRegistry(registryPath string) error {
 			}
 		}
 	}
+	saved := false
 	if _, statErr := os.Stat(registryPath); os.IsNotExist(statErr) {
-		return registry.WithLock(registryPath, func() error {
+		err := registry.WithLock(registryPath, func() error {
 			if _, statErr := os.Stat(registryPath); os.IsNotExist(statErr) {
+				saved = true
 				return registry.Save(registryPath, r)
 			}
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+	}
+	if saved {
+		offerSetupSharing(r)
 	}
 	return nil
+}
+
+// offerSetupSharing asks once, right after the first setup imported
+// existing homes, whether the accounts of a provider should share the
+// first one's settings. Imported homes usually have settings of their own,
+// so sharing moves those aside, as 讓所有帳號共用設定 does.
+func offerSetupSharing(r registry.Registry) {
+	count := map[string]int{}
+	for _, account := range r.Accounts {
+		count[account.Provider]++
+	}
+	if count["claude"] < 2 && count["codex"] < 2 {
+		return
+	}
+	choice, err := pickKey([]kv{
+		{"own", "保留各自的設定"},
+		{"share", "同 provider 的帳號都共用第一個帳號的設定（原本的設定會備份）"},
+	}, breadcrumb(crumbSetup, crumbSetupShare), "匯入的帳號要共用設定嗎：", true)
+	if err != nil || choice != "share" {
+		return
+	}
+	shareAllAccountSettings(r)
 }
 
 func chooseRegisteredAccount(r registry.Registry, crumbs, prompt string) (string, error) {
@@ -746,7 +801,7 @@ func offerSharedSettings(r registry.Registry, account registry.Account, crumbs s
 		// Named before the error is handled: an entry moved aside by a
 		// share that then failed is exactly the one nobody must lose.
 		if share.Backup != "" {
-			fmt.Printf("%s 原本的版本已備份到 %s\n", share.Name, share.Backup)
+			fmt.Printf("%s 原本的版本已備份到 %s\n", share.Name, displayPath(share.Backup))
 		}
 		if share.Err != nil {
 			fmt.Printf("提醒：未能共用 %s：%s\n", share.Name, share.Err)
@@ -800,7 +855,7 @@ func shareAllAccountSettings(r registry.Registry) {
 			// Named before the error is handled: an entry moved aside by a
 			// share that then failed is exactly the one nobody must lose.
 			if share.Backup != "" {
-				fmt.Printf("%s：%s 原本的版本已備份到 %s\n", labels[account.ID], share.Name, share.Backup)
+				fmt.Printf("%s：%s 原本的版本已備份到 %s\n", labels[account.ID], share.Name, displayPath(share.Backup))
 				reported = true
 			}
 			if share.Err != nil {
@@ -891,7 +946,7 @@ func addAccount(registryPath, crumbs string) error {
 	var options []kv
 	for _, d := range discovered {
 		if d.Provider == chosenProvider {
-			options = append(options, kv{"existing|" + d.Home, "使用既有目錄：" + d.Home})
+			options = append(options, kv{"existing|" + d.Home, "使用既有目錄：" + displayPath(d.Home)})
 		}
 	}
 
@@ -899,7 +954,7 @@ func addAccount(registryPath, crumbs string) error {
 	existing := false
 	if len(options) == 0 {
 		confirmation, err := pickKey([]kv{
-			{"confirm", fmt.Sprintf("建立帳號目錄：%s", newHome)},
+			{"confirm", fmt.Sprintf("建立帳號目錄：%s", displayPath(newHome))},
 			{"cancel", "取消"},
 		}, crumbs, "確認新增帳號：", true)
 		if err != nil {
@@ -909,7 +964,7 @@ func addAccount(registryPath, crumbs string) error {
 			return nil
 		}
 	} else {
-		options = append(options, kv{"new", "建立新目錄：" + newHome})
+		options = append(options, kv{"new", "建立新目錄：" + displayPath(newHome)})
 		selected, err := pickKey(options, crumbs, "選擇帳號目錄：", true)
 		if err != nil {
 			return err
@@ -933,7 +988,7 @@ func addAccount(registryPath, crumbs string) error {
 	updated, loadErr := registry.Load(registryPath)
 	if existing {
 		if loadErr == nil {
-			fmt.Printf("已匯入「%s」：%s\n", accountLabels(updated)[account.ID], account.Home)
+			fmt.Printf("已匯入「%s」：%s\n", accountLabels(updated)[account.ID], displayPath(account.Home))
 			offerSharedSettings(updated, account, crumbs, true)
 		}
 		return nil
@@ -1045,7 +1100,7 @@ func manageOneAccount(registryPath, accountID, parentCrumbs string) error {
 				warn(err)
 				continue
 			}
-			fmt.Printf("已移除「%s」，帳號資料保留在 %s。\n", label, account.Home)
+			fmt.Printf("已移除「%s」，帳號資料保留在 %s。\n", label, displayPath(account.Home))
 			return nil
 		}
 	}
@@ -1105,7 +1160,7 @@ func setUsageDir(registryPath, crumbs string) error {
 	if resolved == "" {
 		fmt.Println("用量資料目錄已清除，將使用預設路徑。")
 	} else {
-		fmt.Printf("用量資料目錄已設定為：%s\n", resolved)
+		fmt.Printf("用量資料目錄已設定為：%s\n", displayPath(resolved))
 	}
 	return nil
 }

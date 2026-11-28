@@ -1173,8 +1173,8 @@ func TestManageAccountsSetsUsageDirectoryAndReportsIt(t *testing.T) {
 	if !strings.Contains(actions, "用量資料目錄") {
 		t.Fatalf("expected 帳號設定 to offer setting the usage directory, got: %s", actions)
 	}
-	if !strings.Contains(stdout, customUsageDir) {
-		t.Fatalf("expected the new directory to be reported back, got: %s", stdout)
+	if !strings.Contains(stdout, "用量資料目錄已設定為：~/"+filepath.Base(customUsageDir)) {
+		t.Fatalf("expected the new directory to be reported back under ~, got: %s", stdout)
 	}
 	if strings.Contains(stdout, "主選單 > 帳號設定 > 用量資料目錄") {
 		t.Fatalf("expected the input path bar not to remain in stdout, got: %s", stdout)
@@ -2102,7 +2102,7 @@ func TestAddingAnExistingDirectorySharesSettingsAndBacksUpItsOwn(t *testing.T) {
 	if raw, _ := os.ReadFile(backups[0]); string(raw) != `{"own":true}` {
 		t.Fatalf("expected the backup to hold the account's own settings, got %q", raw)
 	}
-	if !strings.Contains(stdout, "已匯入「Claude · 2」") || !strings.Contains(stdout, "已備份到 "+backups[0]) {
+	if !strings.Contains(stdout, "已匯入「Claude · 2」") || !strings.Contains(stdout, "已備份到 ~/.claude-3/"+filepath.Base(backups[0])) {
 		t.Fatalf("expected the import and the backup path to be reported, got: %s", stdout)
 	}
 	if _, err := os.Stat(launched); err == nil {
@@ -2137,5 +2137,120 @@ func TestAddingAnExistingDirectoryCanKeepItsOwnSettings(t *testing.T) {
 	}
 	if _, err := os.Stat(launched); err == nil {
 		t.Fatal("expected an existing directory not to launch the CLI")
+	}
+}
+
+// setupHomes makes ~/.claude and ~/.claude-2, each already used and so
+// holding a settings.json of its own, for the first-run import.
+func setupHomes(t *testing.T) (home, registryPath, first, second string) {
+	t.Helper()
+	home = t.TempDir()
+	runWithFakePath(t, home)
+	first = filepath.Join(home, ".claude")
+	second = filepath.Join(home, ".claude-2")
+	for i, dir := range []string{first, second} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(fmt.Sprintf(`{"n":%d}`, i+1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeScript(t, filepath.Join(home, "bin", "claude"), "#!/usr/bin/env bash\nexit 0\n")
+	return home, filepath.Join(home, "accounts.json"), first, second
+}
+
+// Homes imported on the first run were usually set up already, so the
+// setup offers to share the first account's settings, backing up the rest.
+func TestFirstRunOffersToShareTheImportedAccountsSettings(t *testing.T) {
+	home, registryPath, first, second := setupHomes(t)
+	calls := fakeFzf(t, home, key("import"), typed(""), key("import"), typed(""), key("share"), cancel())
+
+	stdout, stderr, err := runMenu(t, registryPath, home, "")
+	if err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	shareRows := strings.Split(strings.TrimSpace(callFile(t, calls, "rows-4")), "\n")
+	if len(shareRows) != 2 || !strings.HasPrefix(shareRows[0], "own\t") {
+		t.Fatalf("expected keeping each account's settings to come first, got %v", shareRows)
+	}
+	if argv := callFile(t, calls, "argv-4"); !strings.Contains(argv, "ESC 保留各自的設定") {
+		t.Fatalf("expected ESC on the share step to say it keeps the settings, got argv: %s", argv)
+	}
+	link, err := os.Readlink(filepath.Join(second, "settings.json"))
+	if err != nil || link != filepath.Join(first, "settings.json") {
+		t.Fatalf("expected ~/.claude-2 to link to ~/.claude's settings.json, got %q (%v)", link, err)
+	}
+	if !strings.Contains(stdout, "已備份到 ~/.claude-2/settings.json.bak-") {
+		t.Fatalf("expected the backup to be reported under ~, got: %s", stdout)
+	}
+}
+
+// The registry is already saved when the share step opens, so ESC there
+// keeps the settings and goes on to the root menu, not out of the setup.
+func TestFirstRunEscOnTheShareStepKeepsTheSettingsAndOpensTheMenu(t *testing.T) {
+	home, registryPath, _, second := setupHomes(t)
+	calls := fakeFzf(t, home, key("import"), typed(""), key("import"), typed(""), cancel(), cancel())
+
+	stdout, stderr, err := runMenu(t, registryPath, home, "")
+	if err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+	if strings.Contains(stdout, "已取消初次設定") {
+		t.Fatalf("expected ESC on the share step not to cancel the setup, got: %s", stdout)
+	}
+	if argv := callFile(t, calls, "argv-5"); !strings.Contains(argv, "--prompt=選擇功能：") {
+		t.Fatalf("expected the root menu after the share step, got argv: %s", argv)
+	}
+	if info, err := os.Lstat(filepath.Join(second, "settings.json")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected ~/.claude-2 to keep its own settings.json: %v %v", info, err)
+	}
+	r, err := registry.Load(registryPath)
+	if err != nil || len(r.Accounts) != 2 {
+		t.Fatalf("expected both imported accounts to be saved: %+v %v", r.Accounts, err)
+	}
+}
+
+// With one account per provider there is nothing to share between, so the
+// setup goes straight to the root menu.
+func TestFirstRunWithOneAccountPerProviderDoesNotAskAboutSharing(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
+	os.MkdirAll(filepath.Join(home, ".codex"), 0o755)
+	registryPath := filepath.Join(home, "accounts.json")
+	calls := fakeFzf(t, home, key("import"), typed(""), key("import"), typed(""), cancel())
+
+	if _, stderr, err := runMenu(t, registryPath, home, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+	if argv := callFile(t, calls, "argv-4"); !strings.Contains(argv, "--prompt=選擇功能：") {
+		t.Fatalf("expected the root menu right after the import, got argv: %s", argv)
+	}
+}
+
+// `ach h` runs from the command line, outside the menu, so its pickers do
+// not claim a 主選單 that ESC would step back to.
+func TestQuickHandoffPickersDoNotClaimTheMainMenu(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), "#!/usr/bin/env bash\nexit 0\n")
+	calls := fakeFzf(t, home, key("codex-2"))
+	r := registry.Registry{Accounts: []registry.Account{
+		{ID: "codex-1", Provider: "codex", Number: 1, Home: filepath.Join(home, ".codex")},
+		{ID: "codex-2", Provider: "codex", Number: 2, Home: filepath.Join(home, ".codex-2")},
+	}}
+
+	target, err := chooseCodexTarget(r, accountLabels(r))
+	if err != nil || target != "codex-2" {
+		t.Fatalf("expected codex-2 to be picked, got %q (%v)", target, err)
+	}
+	argv := callFile(t, calls, "argv-0")
+	if !strings.Contains(argv, "--header=快速接手\n數字鍵直接選 · ESC 離開\n") {
+		t.Fatalf("expected the ach h picker to say ESC leaves, got argv: %s", argv)
+	}
+	if strings.Contains(argv, "主選單") {
+		t.Fatalf("expected no 主選單 in the ach h path bar, got argv: %s", argv)
 	}
 }
