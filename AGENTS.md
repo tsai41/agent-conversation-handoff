@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`ach` is a macOS-only Go CLI that hands a Claude Code or Codex conversation from one subscription account to another (or to the other tool) by writing a read-only handoff artifact and launching the target account on it. The menu UI is Traditional Chinese; see `README.md` for user-facing behavior.
+`ach` is a macOS-only Go CLI for people who keep several Claude Code and Codex subscription accounts. It launches any registered account per process without touching the global login, continues a conversation on another account (or the other tool) by writing a read-only snapshot of it (the handoff artifact) and launching the target account on that snapshot, shares settings between accounts, and shows Claude usage. The menu UI is Traditional Chinese; see `README.md` for user-facing behavior, which calls the action 接續對話 and the data 對話快照. Command names and internal identifiers keep `handoff`.
 
 Implementation, testing, release and install conventions live in `skills/development-guide`, `skills/release` and `skills/install`. Read the matching one before working; this file does not repeat them.
 
