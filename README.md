@@ -193,6 +193,8 @@ input=$(cat); printf '%s' "$input" | ~/bin/ach usage record
 - status line 是由 Claude Code 啟動的子行程，它的 PATH 不一定含 `~/bin`，所以這裡寫絕對路徑。若你用 `COMMAND` 或 `BIN_DIR` 改過安裝位置，請換成實際路徑。
 - Codex 帳號也會列出，但不提供用量。
 
+`使用帳號對話` 與 `接手對話` 選帳號時，同一份用量也會列在每個帳號旁邊，見 [docs/menu.md](docs/menu.md) 的〈帳號旁的用量〉。
+
 `rate_limits` 只有 Claude Pro／Max 訂閱帳號才有。表格各欄的顯示方式、目錄、檔案格式、多份 snapshot 的選擇規則見 [docs/usage-snapshot.md](docs/usage-snapshot.md)。
 
 ## 設定檔位置

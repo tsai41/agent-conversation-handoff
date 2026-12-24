@@ -22,7 +22,7 @@ Implementation, testing, release and install conventions live in `skills/develop
 - `handoff`: snapshots a source JSONL into `<project>/.agent-handoffs/<id>/` (`source.jsonl`, `transcript.md`, `manifest.json`), built in a private temp dir and published atomically. The source session is only read.
 - `provider`: `syscall.Exec`s into `claude`/`codex` with the account's `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, through the user's shell so project wrappers still apply; also cached auth checks. Launching never returns on success.
 - `menu`: every interactive flow, driven by `fzf` subprocesses (`pickKey`, `pickSession`, `readLine`). Flows are step loops where `errCancelled` (ESC) steps back one level: a sub-flow returns it and its caller re-opens its own picker, so a new flow does the same rather than exiting. `warn` reports a correctable failure and keeps the current picker open. Every picker goes through `fzfArgs`; the path bar comes from `breadcrumb` and its ESC hint from `escHint`, so a new level adds a crumb constant instead of literal text. Paths shown on screen go through `displayPath` (`~/...`); the registry keeps full paths.
-- `usage`: reads quota snapshot files written by `ach usage record` (run from a status line) and renders the 查看用量 table. It never calls an API.
+- `usage`: reads quota snapshot files written by `ach usage record` (run from a status line) and renders the 查看用量 table. `TableLines` gives the same cells one line per account, which `pickAccount` in `menu` puts beside the labels of the chat and handoff account pickers. It never calls an API.
 - `uninstall`: removes only what ach created.
 
 ## Testing the menu
