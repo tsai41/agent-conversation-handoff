@@ -108,11 +108,11 @@ ach
 1. 選擇來源帳號。所有已登記帳號都會列出，因為接手只讀來源帳號的檔案，不需要它的 CLI。
 2. 依時間、對話 ID 與第一句需求選擇來源對話。已知對話 ID 的做法見「直接輸入對話 ID」。
 3. 選擇目標帳號。排除來源帳號本身，只列出 CLI 已安裝的。
-4. 使用 `claude auth status` 或 `codex login status` 驗證目標登入狀態（每個帳號快取 5 分鐘）。
+4. 使用 `claude auth status` 或 `codex login status` 驗證目標登入狀態。驗證通過的結果每個帳號快取 5 分鐘；沒通過的不快取，下一次會重新驗證。
 5. 驗證通過後才建立對話快照。
 6. 使用目標帳號開啟新對話並讀取對話快照。
 
-若目標未登入，流程會在建立對話快照前停止並提示先登入。同一帳號不能同時作為來源與目標。
+若目標沒通過登入驗證，不會建立對話快照。選單會印一行「提醒」並回到選擇目標帳號，登入後再選一次，或改選其他帳號；`ach h` 則直接以錯誤結束。同一帳號不能同時作為來源與目標。
 
 ### 快捷模式
 
@@ -192,6 +192,8 @@ input=$(cat); printf '%s' "$input" | ~/bin/ach usage record
 - 每個 Claude 帳號的 status line 都要有這一行。status line 設定在 `settings.json` 裡，帳號之間共用 `settings.json` 時（見〈共用設定〉）只要加一次。
 - status line 是由 Claude Code 啟動的子行程，它的 PATH 不一定含 `~/bin`，所以這裡寫絕對路徑。若你用 `COMMAND` 或 `BIN_DIR` 改過安裝位置，請換成實際路徑。
 - Codex 帳號也會列出，但不提供用量。
+
+`使用帳號對話` 與 `接手對話` 選帳號時，同一份用量也會列在每個帳號旁邊，見 [docs/menu.md](docs/menu.md) 的〈帳號旁的用量〉。
 
 `rate_limits` 只有 Claude Pro／Max 訂閱帳號才有。表格各欄的顯示方式、目錄、檔案格式、多份 snapshot 的選擇規則見 [docs/usage-snapshot.md](docs/usage-snapshot.md)。
 

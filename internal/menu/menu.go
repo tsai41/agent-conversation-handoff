@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +50,19 @@ func (e *noMatchError) Error() string {
 
 func (e *noMatchError) Is(target error) bool { return target == errNoMatch }
 
+// targetAuthError is a handoff target that did not pass its login check.
+// The menu reopens the target picker on it, since logging in or picking
+// another account fixes it; the commands that take the target as an
+// argument exit with its message.
+type targetAuthError struct {
+	accountID string
+	label     string
+}
+
+func (e *targetAuthError) Error() string {
+	return fmt.Sprintf("target account is not authenticated: %s", e.accountID)
+}
+
 // warn reports a failed action the user can correct and retry from the same
 // menu, which stays open.
 func warn(err error) {
@@ -63,6 +77,11 @@ func warn(err error) {
 			msg += fmt.Sprintf("（無法搜尋：%s）", strings.Join(noMatch.unsearched, "；"))
 		}
 		fmt.Printf("提醒：%s。\n", msg)
+		return
+	}
+	var unauthenticated *targetAuthError
+	if errors.As(err, &unauthenticated) {
+		fmt.Printf("提醒：無法確認「%s」已登入。登入後再選一次，或改選其他帳號。\n", unauthenticated.label)
 		return
 	}
 	fmt.Printf("提醒：%v\n", err)
@@ -198,6 +217,12 @@ func escHint(crumbs string) string {
 // prefixed "1. ", "2. ", ... and fzf is given digit-key shortcuts
 // (pos(N)+accept) so a single keypress selects and accepts, up to 9 items.
 func pickKey(candidates []kv, crumbs, prompt string, numbered bool) (string, error) {
+	return pickKeyUnderTitles(candidates, "", crumbs, prompt, numbered)
+}
+
+// pickKeyUnderTitles is pickKey with a line of column titles as the last
+// header line, directly above the rows whose labels carry those columns.
+func pickKeyUnderTitles(candidates []kv, titles, crumbs, prompt string, numbered bool) (string, error) {
 	if _, err := exec.LookPath("fzf"); err != nil {
 		return "", fmt.Errorf("fzf is required")
 	}
@@ -218,6 +243,9 @@ func pickKey(candidates []kv, crumbs, prompt string, numbered bool) (string, err
 	hint := escHint(crumbs)
 	if numbered {
 		hint = hintDigits + " · " + hint
+	}
+	if titles != "" {
+		hint += "\n" + titles
 	}
 	args := fzfArgs(crumbs, hint, prompt, "--with-nth=2..", "--delimiter=\t")
 	if numbered {
@@ -364,6 +392,53 @@ func accountLabels(r registry.Registry) map[string]string {
 	return labels
 }
 
+// pickerSideCols is the width fzf takes beside a numbered row: the pointer
+// gutter, the "N. " prefix and the scrollbar column.
+const pickerSideCols = 6
+
+// withUsage appends each account's usage to its label, in the columns and
+// words of 查看用量, so an account can be chosen by what it has left. It
+// returns the column titles to show above the rows. Order and keys are
+// untouched. The labels come back as they were, with no titles, when no
+// candidate is a Claude account or the columns do not fit the terminal.
+func withUsage(r registry.Registry, usageDir string, candidates []kv) (rows []kv, titles string) {
+	claudeIDs := map[string]bool{}
+	for _, account := range r.Accounts {
+		claudeIDs[account.ID] = account.Provider == "claude"
+	}
+	if !slices.ContainsFunc(candidates, func(c kv) bool { return claudeIDs[c.Key] }) {
+		return candidates, ""
+	}
+	// An unreadable directory reads as no data here; 查看用量 says why.
+	snapshots, _ := usage.LoadDir(usageDir)
+	byID := map[string]usage.Row{}
+	for _, row := range usage.BuildRows(r, usage.MatchLatest(r.Accounts, snapshots), time.Now()) {
+		byID[row.ID] = row
+	}
+	cells := make([]usage.Row, len(candidates))
+	for i, c := range candidates {
+		cells[i] = byID[c.Key]
+		// The picker label already says an account is archived.
+		cells[i].Label, cells[i].Archived = c.Label, false
+	}
+	header, lines, fits := usage.TableLines(cells, terminalWidth()-pickerSideCols)
+	if !fits {
+		return candidates, ""
+	}
+	rows = make([]kv, len(candidates))
+	for i, c := range candidates {
+		rows[i] = kv{c.Key, lines[i]}
+	}
+	return rows, strings.Repeat(" ", len("1. ")) + header
+}
+
+// pickAccount is the numbered account picker of the chat and handoff flows,
+// where the choice depends on which account still has quota.
+func pickAccount(r registry.Registry, usageDir string, candidates []kv, crumbs, prompt string) (string, error) {
+	rows, titles := withUsage(r, usageDir, candidates)
+	return pickKeyUnderTitles(rows, titles, crumbs, prompt, true)
+}
+
 // RegistryHandoff verifies source != target and target is authenticated,
 // snapshots the source session into project, and (if launch) execs into
 // the target account pointed at the new artifact.
@@ -387,7 +462,7 @@ func RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project stri
 		fmt.Println("驗證目標帳號登入狀態...")
 	})
 	if err != nil || !authenticated {
-		return fmt.Errorf("target account is not authenticated: %s", targetID)
+		return &targetAuthError{accountID: targetID, label: accountLabels(r)[targetID]}
 	}
 	artifact, err := handoff.Create(sessionPath, project, source.Provider)
 	if err != nil {
@@ -408,7 +483,7 @@ func RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project stri
 // registered account is offered whether or not its CLI is installed:
 // handing a conversation off only reads the source account's files, and an
 // id typed at the next level can turn out to belong to any account anyway.
-func chooseSourceAccount(r registry.Registry, labels map[string]string) (string, error) {
+func chooseSourceAccount(r registry.Registry, labels map[string]string, usageDir string) (string, error) {
 	rows := registry.Rows(r)
 	candidates := make([]kv, 0, len(rows))
 	for _, row := range rows {
@@ -417,14 +492,15 @@ func chooseSourceAccount(r registry.Registry, labels map[string]string) (string,
 	if len(candidates) == 0 {
 		return "", fmt.Errorf("no account is registered")
 	}
-	return pickKey(candidates, breadcrumb(crumbHandoff, crumbSource), "選擇來源帳號：", true)
+	return pickAccount(r, usageDir, candidates, breadcrumb(crumbHandoff, crumbSource), "選擇來源帳號：")
 }
 
 // interactiveRegistryHandoff is a three-step wizard (source agent ->
 // conversation -> target agent). Backing out of a step returns to the step
 // before it rather than the whole flow, except at the first step: ESC
-// there is the flow's own cancellation, propagated to the caller.
-func interactiveRegistryHandoff(registryPath, project string) error {
+// there is the flow's own cancellation, propagated to the caller. A target
+// that fails its login check reopens the target step.
+func interactiveRegistryHandoff(registryPath, project, usageDir string) error {
 	r, err := registry.Load(registryPath)
 	if err != nil {
 		return err
@@ -445,7 +521,7 @@ func interactiveRegistryHandoff(registryPath, project string) error {
 	for {
 		switch step {
 		case stepSource:
-			sourceID, err = chooseSourceAccount(r, labels)
+			sourceID, err = chooseSourceAccount(r, labels, usageDir)
 			if err != nil {
 				return err
 			}
@@ -473,7 +549,7 @@ func interactiveRegistryHandoff(registryPath, project string) error {
 				return err
 			}
 			if sessionPath == "" {
-				if err := manualIDHandoff(registryPath, r, labels, typed, project); err != nil {
+				if err := manualIDHandoff(registryPath, r, labels, typed, project, usageDir); err != nil {
 					if errors.Is(err, errNoMatch) || errors.Is(err, session.ErrIDTooShort) {
 						warn(err)
 						continue
@@ -488,7 +564,7 @@ func interactiveRegistryHandoff(registryPath, project string) error {
 			step = stepTarget
 
 		case stepTarget:
-			targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceCrumb, crumbTarget))
+			targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceCrumb, crumbTarget), usageDir)
 			if err != nil {
 				if errors.Is(err, errCancelled) {
 					step = stepSession
@@ -496,7 +572,13 @@ func interactiveRegistryHandoff(registryPath, project string) error {
 				}
 				return err
 			}
-			return RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project, true)
+			err = RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project, true)
+			var unauthenticated *targetAuthError
+			if errors.As(err, &unauthenticated) {
+				warn(err)
+				continue
+			}
+			return err
 		}
 	}
 }
@@ -577,7 +659,7 @@ func chooseCodexTarget(r registry.Registry, labels map[string]string) (string, e
 // manualIDHandoff resolves a conversation id typed by the user against every
 // registered account, so the source account comes from wherever the id was
 // actually found rather than from the source account picked beforehand.
-func manualIDHandoff(registryPath string, r registry.Registry, labels map[string]string, fragment, project string) error {
+func manualIDHandoff(registryPath string, r registry.Registry, labels map[string]string, fragment, project, usageDir string) error {
 	if fragment == "" {
 		return fmt.Errorf("no conversation id entered")
 	}
@@ -634,11 +716,19 @@ func manualIDHandoff(registryPath string, r registry.Registry, labels map[string
 	}
 
 	sourceID := chosen.accountID
-	targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceAccountCrumb(labels[sourceID]), crumbTarget))
-	if err != nil {
+	for {
+		targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceAccountCrumb(labels[sourceID]), crumbTarget), usageDir)
+		if err != nil {
+			return err
+		}
+		err = finishManualHandoff(registryPath, sourceID, targetID, labels, chosen.match, project)
+		var unauthenticated *targetAuthError
+		if errors.As(err, &unauthenticated) {
+			warn(err)
+			continue
+		}
 		return err
 	}
-	return finishManualHandoff(registryPath, sourceID, targetID, labels, chosen.match, project)
 }
 
 func finishManualHandoff(registryPath, sourceID, targetID string, labels map[string]string, match session.Match, project string) error {
@@ -665,7 +755,7 @@ func resolvePath(path string) string {
 	return path
 }
 
-func chooseTargetExcluding(r registry.Registry, labels map[string]string, sourceID, crumbs string) (string, error) {
+func chooseTargetExcluding(r registry.Registry, labels map[string]string, sourceID, crumbs, usageDir string) (string, error) {
 	var candidates []kv
 	for _, account := range registry.DisplayOrder(r) {
 		if account.ID == sourceID || !cliInstalled(account) {
@@ -676,7 +766,7 @@ func chooseTargetExcluding(r registry.Registry, labels map[string]string, source
 	if len(candidates) == 0 {
 		return "", fmt.Errorf("no different target account is available")
 	}
-	return pickKey(candidates, crumbs, "選擇目標帳號：", true)
+	return pickAccount(r, usageDir, candidates, crumbs, "選擇目標帳號：")
 }
 
 func bootstrapRegistry(registryPath string) error {
@@ -1242,7 +1332,7 @@ func reportTrustSync(label string, result registry.TrustSync) {
 // own cancellation, propagated to the caller. provider.LaunchSession and
 // provider.ResumeSession exec, so this only returns when nothing could be
 // launched or the user backed out.
-func launchAccount(registryPath string) error {
+func launchAccount(registryPath, usageDir string) error {
 	r, err := registry.Load(registryPath)
 	if err != nil {
 		return err
@@ -1263,7 +1353,7 @@ func launchAccount(registryPath string) error {
 	for {
 		selected := candidates[0].Key
 		if !single {
-			selected, err = pickKey(candidates, breadcrumb(crumbChat), "選擇帳號：", true)
+			selected, err = pickAccount(r, usageDir, candidates, breadcrumb(crumbChat), "選擇帳號：")
 			if err != nil {
 				return err
 			}
@@ -1445,7 +1535,8 @@ func Run(registryPath, usageDirFlag string, usageDirFlagExplicit bool) error {
 		}
 		switch action {
 		case "chat":
-			if err := launchAccount(registryPath); err != nil {
+			usageDir := ResolveUsageDir(registryPath, usageDirFlag, usageDirFlagExplicit)
+			if err := launchAccount(registryPath, usageDir); err != nil {
 				if errors.Is(err, errCancelled) {
 					continue
 				}
@@ -1457,7 +1548,8 @@ func Run(registryPath, usageDirFlag string, usageDirFlagExplicit bool) error {
 			if err != nil {
 				return err
 			}
-			if err := interactiveRegistryHandoff(registryPath, cwd); err != nil {
+			usageDir := ResolveUsageDir(registryPath, usageDirFlag, usageDirFlagExplicit)
+			if err := interactiveRegistryHandoff(registryPath, cwd, usageDir); err != nil {
 				if errors.Is(err, errCancelled) {
 					continue
 				}

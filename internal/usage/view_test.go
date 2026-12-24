@@ -355,3 +355,64 @@ Claude · 1（已封存）
 		t.Fatalf("stacked output mismatch\ngot:\n%s\nwant:\n%s", buf.String(), want)
 	}
 }
+
+func TestBuildRowsShortCellsDropOnlyTheResetTime(t *testing.T) {
+	snap := Snapshot{CheckedAt: viewNow.Add(-2 * time.Hour),
+		FiveHour: &Window{UsedPercentage: pct(45), ResetsAt: at(2 * time.Hour)},
+		SevenDay: &Window{UsedPercentage: pct(98), ResetsAt: at(-time.Minute)}}
+	rows := BuildRows(claudeRegistry(), map[string]Snapshot{"claude-1": snap}, viewNow)
+	got := rows[0]
+	if got.ID != "claude-1" {
+		t.Fatalf("row id = %q, want claude-1", got.ID)
+	}
+	if got.FiveHour != "45%  2 小時後重置" || got.FiveHourShort != "45%" {
+		t.Fatalf("five-hour cells = %q / %q, want the short one without the reset time", got.FiveHour, got.FiveHourShort)
+	}
+	if got.SevenDay != "已重置" || got.SevenDayShort != "已重置" {
+		t.Fatalf("seven-day cells = %q / %q, want both to say the window has reset", got.SevenDay, got.SevenDayShort)
+	}
+}
+
+func pickerRows() []Row {
+	return []Row{
+		{Label: "Claude · 2 · main", FiveHour: "已重置", FiveHourShort: "已重置", SevenDay: "98%  1 天後重置", SevenDayShort: "98%", Freshness: "2 小時前"},
+		{Label: "Codex", FiveHour: "不支援", FiveHourShort: "不支援", SevenDay: "不支援", SevenDayShort: "不支援", Freshness: "–"},
+	}
+}
+
+func TestTableLinesKeepsResetTimesWhenTheyFit(t *testing.T) {
+	header, lines, fits := TableLines(pickerRows(), 200)
+	if !fits {
+		t.Fatal("expected the table to fit 200 columns")
+	}
+	wantHeader := "帳號               5 小時  7 天             更新"
+	wantLines := []string{
+		"Claude · 2 · main  已重置  98%  1 天後重置  2 小時前",
+		"Codex              不支援  不支援           –",
+	}
+	if header != wantHeader || !slices.Equal(lines, wantLines) {
+		t.Fatalf("got header %q and lines %q, want %q and %q", header, lines, wantHeader, wantLines)
+	}
+}
+
+func TestTableLinesDropsResetTimesWhenTheFullCellsAreTooWide(t *testing.T) {
+	full := tableWidth(t, pickerRows())
+	header, lines, fits := TableLines(pickerRows(), full-1)
+	if !fits {
+		t.Fatalf("expected the short cells to fit %d columns", full-1)
+	}
+	wantHeader := "帳號               5 小時  7 天    更新"
+	wantLines := []string{
+		"Claude · 2 · main  已重置  98%     2 小時前",
+		"Codex              不支援  不支援  –",
+	}
+	if header != wantHeader || !slices.Equal(lines, wantLines) {
+		t.Fatalf("got header %q and lines %q, want %q and %q", header, lines, wantHeader, wantLines)
+	}
+}
+
+func TestTableLinesReportsWhenEvenTheShortCellsAreTooWide(t *testing.T) {
+	if _, _, fits := TableLines(pickerRows(), 20); fits {
+		t.Fatal("expected a 20-column width to fit neither layout")
+	}
+}

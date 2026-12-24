@@ -1643,7 +1643,7 @@ func TestHandoffSourcePickerOrdersByAccountNumber(t *testing.T) {
 		{ID: "claude-2", Provider: "claude", Number: 2},
 	}}
 
-	if _, err := chooseSourceAccount(r, map[string]string{}); err != nil {
+	if _, err := chooseSourceAccount(r, map[string]string{}, filepath.Join(home, "usage")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1670,10 +1670,11 @@ func TestEveryAccountPickerListsAccountsInTheSameOrder(t *testing.T) {
 	}}
 	labels := accountLabels(r)
 
-	if _, err := chooseSourceAccount(r, labels); err != nil {
+	usageDir := filepath.Join(home, "usage")
+	if _, err := chooseSourceAccount(r, labels, usageDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := chooseTargetExcluding(r, labels, "", ""); err != nil {
+	if _, err := chooseTargetExcluding(r, labels, "", "", usageDir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := chooseRegisteredAccount(r, "", ""); err != nil {
@@ -2252,5 +2253,323 @@ func TestQuickHandoffPickersDoNotClaimTheMainMenu(t *testing.T) {
 	}
 	if strings.Contains(argv, "主選單") {
 		t.Fatalf("expected no 主選單 in the ach h path bar, got argv: %s", argv)
+	}
+}
+
+// handoffFixture registers one Claude and one Codex account under home and
+// gives the Claude account one conversation in project.
+func handoffFixture(t *testing.T, home string) (registryPath, project, sessionPath string) {
+	t.Helper()
+	project = filepath.Join(home, "project")
+	claudeHome := filepath.Join(home, ".claude")
+	codexHome := filepath.Join(home, ".codex")
+	for _, dir := range []string{project, codexHome} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolvedProject, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionDir := filepath.Join(claudeHome, "projects", session.ClaudeProjectID(resolvedProject))
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaa-1111-4222-8333-44444444abcd"
+	sessionPath = filepath.Join(sessionDir, id+".jsonl")
+	content := fmt.Sprintf(`{"type":"user","sessionId":%q,"message":{"content":"continue this"}}`+"\n", id)
+	if err := os.WriteFile(sessionPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registryPath = filepath.Join(home, "accounts.json")
+	writeRegistry(t, registryPath, claudeHome, codexHome)
+	writeScript(t, filepath.Join(home, "bin", "claude"), "#!/usr/bin/env bash\nexit 0\n")
+	return registryPath, project, sessionPath
+}
+
+// codexLoggedInAfterFirstCheck fakes a Codex CLI whose first login check
+// fails and whose later ones pass, as when the user logs in from another
+// terminal in between. It returns the file a launch writes its argv to.
+func codexLoggedInAfterFirstCheck(t *testing.T, home string) string {
+	t.Helper()
+	launched := filepath.Join(home, "launched")
+	writeScript(t, filepath.Join(home, "bin", "codex"), fmt.Sprintf(`#!/usr/bin/env bash
+if [ "$1 $2" = 'login status' ]; then
+  if [ -e %[1]q ]; then exit 0; fi
+  : > %[1]q
+  exit 1
+fi
+printf '%%s' "$*" > %[2]q
+`, filepath.Join(home, "checked-once"), launched))
+	return launched
+}
+
+const loggedOutCodex = "#!/usr/bin/env bash\nexit 1\n"
+
+func TestHandoffToLoggedOutTargetReopensTheTargetPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	launched := codexLoggedInAfterFirstCheck(t, home)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), key("codex-1"), key("codex-1"))
+
+	stdout, stderr, err := runMenu(t, registryPath, project, "")
+	if err != nil {
+		t.Fatalf("expected the menu to stay open after a logged-out target, got: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "提醒：無法確認「Codex」已登入。") {
+		t.Fatalf("expected a reminder naming the logged-out target, got: %s", stdout)
+	}
+	if targetAgain := callFile(t, calls, "argv-4"); !strings.Contains(targetAgain, "--header=主選單 > 接手對話 > 來源帳號：Claude > 目標帳號") {
+		t.Fatalf("expected the target picker to reopen, got argv: %s", targetAgain)
+	}
+	if _, err := os.Stat(launched); err != nil {
+		t.Fatalf("expected the retry after logging in to launch the target: %v", err)
+	}
+}
+
+func TestHandoffByTypedIDToLoggedOutTargetReopensTheTargetPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, _ := handoffFixture(t, home)
+	launched := codexLoggedInAfterFirstCheck(t, home)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), typed("aaaaaaaa"), key("codex-1"), key("codex-1"))
+
+	stdout, stderr, err := runMenu(t, registryPath, project, "")
+	if err != nil {
+		t.Fatalf("expected the menu to stay open after a logged-out target, got: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "提醒：無法確認「Codex」已登入。") {
+		t.Fatalf("expected a reminder naming the logged-out target, got: %s", stdout)
+	}
+	if targetAgain := callFile(t, calls, "argv-4"); !strings.Contains(targetAgain, "--header=主選單 > 接手對話 > 來源帳號：Claude > 目標帳號") {
+		t.Fatalf("expected the target picker to reopen, got argv: %s", targetAgain)
+	}
+	if _, err := os.Stat(launched); err != nil {
+		t.Fatalf("expected the retry after logging in to launch the target: %v", err)
+	}
+}
+
+func TestHandoffEscAfterLoggedOutTargetReturnsToSessionPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), key("codex-1"), cancel())
+
+	if _, stderr, err := runMenu(t, registryPath, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+	if sessionAgain := callFile(t, calls, "rows-5"); !strings.Contains(sessionAgain, "aaaaaaaa…abcd") {
+		t.Fatalf("expected ESC at the reopened target picker to return to the session picker, got: %s", sessionAgain)
+	}
+}
+
+func TestRegistryHandoffToLoggedOutTargetKeepsItsError(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+
+	err := RegistryHandoff(registryPath, "claude-1", "codex-1", sessionPath, project, false)
+	if err == nil || err.Error() != "target account is not authenticated: codex-1" {
+		t.Fatalf("expected the unchanged not-authenticated error, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(project, ".agent-handoffs")); statErr == nil {
+		t.Fatal("expected no snapshot to be written for a logged-out target")
+	}
+}
+
+func TestQuickHandoffToLoggedOutTargetFailsWithoutAPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, _ := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+	calls := fakeFzf(t, home)
+
+	_, stderr, err := runQuickHandoff(t, registryPath, "aaaaaaaa", project)
+	if err == nil {
+		t.Fatal("expected quick handoff to a logged-out target to exit non-zero")
+	}
+	if !strings.Contains(stderr, "target account is not authenticated: codex-1") {
+		t.Fatalf("expected the unchanged not-authenticated error, got stderr: %s", stderr)
+	}
+	if _, statErr := os.Stat(filepath.Join(calls, "rows-0")); statErr == nil {
+		t.Fatal("expected no picker to open")
+	}
+}
+
+// usageFixture registers two Claude accounts and one Codex account under
+// home, gives the first Claude account one conversation in project, and
+// returns an empty usage directory for writeUsageSnapshot.
+func usageFixture(t *testing.T, home string) (registryPath, project, usageDir, sessionPath string) {
+	t.Helper()
+	registryPath, project, sessionPath = handoffFixture(t, home)
+	for _, dir := range []string{filepath.Join(home, ".claude-2"), filepath.Join(home, "usage")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRegistryTwoClaudeAccounts(t, registryPath, filepath.Join(home, ".claude"), filepath.Join(home, ".claude-2"), filepath.Join(home, ".codex"))
+	writeScript(t, filepath.Join(home, "bin", "codex"), "#!/usr/bin/env bash\nexit 0\n")
+	return registryPath, project, filepath.Join(home, "usage"), sessionPath
+}
+
+// usageWindow is one window of a fixture snapshot, with times given
+// relative to now.
+type usageWindow struct {
+	percentage int
+	resetsIn   time.Duration
+}
+
+func writeUsageSnapshot(t *testing.T, usageDir, accountHome string, checkedAgo time.Duration, fiveHour, sevenDay usageWindow) {
+	t.Helper()
+	configDir, err := filepath.EvalSymlinks(accountHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	stamp := func(offset time.Duration) string { return now.Add(offset).UTC().Format(time.RFC3339) }
+	content := fmt.Sprintf(`{
+		"version": 1,
+		"config_dir": %q,
+		"checked_at": %q,
+		"five_hour": {"used_percentage": %d, "resets_at": %q},
+		"seven_day": {"used_percentage": %d, "resets_at": %q}
+	}`, configDir, stamp(-checkedAgo), fiveHour.percentage, stamp(fiveHour.resetsIn), sevenDay.percentage, stamp(sevenDay.resetsIn))
+	if err := os.WriteFile(filepath.Join(usageDir, filepath.Base(accountHome)+".json"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFreshUsage(t *testing.T, usageDir, accountHome string) {
+	t.Helper()
+	writeUsageSnapshot(t, usageDir, accountHome, 10*time.Minute+30*time.Second,
+		usageWindow{97, 3*time.Hour + 10*time.Minute}, usageWindow{61, 3*24*time.Hour + 2*time.Hour})
+}
+
+func TestChatAccountPickerShowsUsageBesideEachAccount(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, usageDir, _ := usageFixture(t, home)
+	writeFreshUsage(t, usageDir, filepath.Join(home, ".claude"))
+	writeUsageSnapshot(t, usageDir, filepath.Join(home, ".claude-2"), 3*24*time.Hour+time.Hour,
+		usageWindow{88, -2 * 24 * time.Hour}, usageWindow{30, 2*24*time.Hour + 2*time.Hour})
+	t.Setenv("COLUMNS", "120")
+
+	calls := fakeFzf(t, home, key("chat"), cancel(), cancel())
+	if _, stderr, err := runMenuWithUsageDir(t, registryPath, usageDir, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	wantRows := "claude-1\t1. Claude · 1  97%  3 小時後重置  61%  3 天後重置  10 分鐘前\n" +
+		"claude-2\t2. Claude · 2  已重置" + strings.Repeat(" ", 13) + "30%  2 天後重置  3 天前\n" +
+		"codex-1\t3. Codex" + strings.Repeat(" ", 7) + "不支援" + strings.Repeat(" ", 13) + "不支援" + strings.Repeat(" ", 11) + "–\n"
+	if rows := callFile(t, calls, "rows-1"); rows != wantRows {
+		t.Fatalf("account rows mismatch\ngot:\n%s\nwant:\n%s", rows, wantRows)
+	}
+	wantHeader := "--header=主選單 > 使用帳號對話\n" +
+		"數字鍵直接選 · ESC 回上一層\n" +
+		"   帳號" + strings.Repeat(" ", 8) + "5 小時" + strings.Repeat(" ", 13) + "7 天" + strings.Repeat(" ", 13) + "更新\n"
+	if argv := callFile(t, calls, "argv-1"); !strings.Contains(argv, wantHeader) {
+		t.Fatalf("expected the column titles under the key hint, got argv:\n%s", argv)
+	}
+}
+
+func TestHandoffAccountPickersShowUsageAndKeepPlainLabelsInThePathBar(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, usageDir, sessionPath := usageFixture(t, home)
+	writeFreshUsage(t, usageDir, filepath.Join(home, ".claude"))
+	t.Setenv("COLUMNS", "120")
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), cancel(), cancel(), cancel(), cancel())
+	if _, stderr, err := runMenuWithUsageDir(t, registryPath, usageDir, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	if sources := callFile(t, calls, "rows-1"); !strings.Contains(sources, "claude-1\t1. Claude · 1  97%  3 小時後重置  61%  3 天後重置  10 分鐘前\n") {
+		t.Fatalf("expected usage beside the source accounts, got:\n%s", sources)
+	}
+	wantTargets := "claude-2\t1. Claude · 2  –" + strings.Repeat(" ", 7) + "–" + strings.Repeat(" ", 7) + "沒有資料\n" +
+		"codex-1\t2. Codex" + strings.Repeat(" ", 7) + "不支援  不支援  –\n"
+	if targets := callFile(t, calls, "rows-3"); targets != wantTargets {
+		t.Fatalf("target rows mismatch\ngot:\n%s\nwant:\n%s", targets, wantTargets)
+	}
+	wantHeader := "--header=主選單 > 接手對話 > 來源帳號：Claude · 1 > 目標帳號\n" +
+		"數字鍵直接選 · ESC 回上一層\n" +
+		"   帳號" + strings.Repeat(" ", 8) + "5 小時  7 天    更新\n"
+	if argv := callFile(t, calls, "argv-3"); !strings.Contains(argv, wantHeader) {
+		t.Fatalf("expected a plain source label in the path bar and the column titles below, got argv:\n%s", argv)
+	}
+}
+
+func TestAccountPickerDropsResetTimesInANarrowTerminal(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, usageDir, _ := usageFixture(t, home)
+	writeFreshUsage(t, usageDir, filepath.Join(home, ".claude"))
+	t.Setenv("COLUMNS", "60")
+
+	calls := fakeFzf(t, home, key("chat"), cancel(), cancel())
+	if _, stderr, err := runMenuWithUsageDir(t, registryPath, usageDir, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	wantRows := "claude-1\t1. Claude · 1  97%     61%     10 分鐘前\n" +
+		"claude-2\t2. Claude · 2  –" + strings.Repeat(" ", 7) + "–" + strings.Repeat(" ", 7) + "沒有資料\n" +
+		"codex-1\t3. Codex" + strings.Repeat(" ", 7) + "不支援  不支援  –\n"
+	if rows := callFile(t, calls, "rows-1"); rows != wantRows {
+		t.Fatalf("account rows mismatch\ngot:\n%s\nwant:\n%s", rows, wantRows)
+	}
+}
+
+func TestAccountPickerShowsOnlyLabelsWhenUsageDoesNotFit(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, usageDir, _ := usageFixture(t, home)
+	writeFreshUsage(t, usageDir, filepath.Join(home, ".claude"))
+	t.Setenv("COLUMNS", "30")
+
+	calls := fakeFzf(t, home, key("chat"), cancel(), cancel())
+	if _, stderr, err := runMenuWithUsageDir(t, registryPath, usageDir, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	wantRows := "claude-1\t1. Claude · 1\nclaude-2\t2. Claude · 2\ncodex-1\t3. Codex\n"
+	if rows := callFile(t, calls, "rows-1"); rows != wantRows {
+		t.Fatalf("account rows mismatch\ngot:\n%s\nwant:\n%s", rows, wantRows)
+	}
+	if argv := callFile(t, calls, "argv-1"); strings.Contains(argv, "帳號  ") {
+		t.Fatalf("expected no column titles without the columns, got argv:\n%s", argv)
+	}
+}
+
+func TestTargetPickerWithOnlyCodexAccountsShowsNoUsageColumns(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), "#!/usr/bin/env bash\nexit 0\n")
+	usageDir := filepath.Join(home, "usage")
+	if err := os.MkdirAll(usageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFreshUsage(t, usageDir, filepath.Join(home, ".claude"))
+	t.Setenv("COLUMNS", "120")
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), cancel(), cancel(), cancel(), cancel())
+	if _, stderr, err := runMenuWithUsageDir(t, registryPath, usageDir, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+
+	if targets := callFile(t, calls, "rows-3"); targets != "codex-1\t1. Codex\n" {
+		t.Fatalf("expected a plain Codex target row, got:\n%s", targets)
+	}
+	if argv := callFile(t, calls, "argv-3"); strings.Contains(argv, "5 小時") {
+		t.Fatalf("expected no column titles for Codex-only targets, got argv:\n%s", argv)
 	}
 }
