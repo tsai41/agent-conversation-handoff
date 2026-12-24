@@ -138,6 +138,25 @@ ach h bbbbbbbb
 - 不限專案。對話若是在別的目錄開的，會先印出原本的目錄提醒你，對話快照仍建立在目前專案。
 - 專案完全沒有對話紀錄時一樣走得到。
 
+## 指定帳號開新對話
+
+給腳本或其他自動化工具用的入口，不開選單，直接用指定帳號在指定目錄開一個全新對話：
+
+```bash
+ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.txt --permission-mode plan
+```
+
+- `--account-id`：必填，用 `ach accounts list --registry <path>` 列出的帳號 ID。不會自動選帳號，找不到就停止。
+- `--cwd`：對話的工作目錄，省略時用目前目錄。目錄不存在或不是目錄時停止，不會改用其他目錄。
+- `--prompt` 或 `--prompt-file`：第一句指令，二擇一，也可以都不給。多行或較長的內容請用 `--prompt-file`，檔案上限 64 KiB。
+- `--permission-mode`：只給 Claude 帳號，可用 `acceptEdits`、`auto`、`dontAsk`、`manual`、`plan`。
+- `--sandbox`、`--ask-for-approval`：只給 Codex 帳號，分別可用 `read-only`、`workspace-write` 與 `on-request`、`never`。
+
+權限參數用在不對應的 provider，或值不在上列清單內，都會直接停止。關閉全部權限檢查的值（`bypassPermissions`、`danger-full-access`）不提供。
+
+啟動前會用 provider 官方 CLI 即時驗證登入狀態，未登入就停止，請先從選單的帳號設定登入。這個入口不讀任何對話紀錄、不建立交接資料、不 `resume`，也不寫入 registry 或其他設定檔。
+
+失敗時不會啟動 provider CLI，原因印在 stderr：結束碼 `2` 是呼叫方式有誤（缺參數、參數不適用該帳號），`1` 是其餘情況（帳號未登記、未登入、目錄或 CLI 不存在等）。
 
 ## 對話快照
 

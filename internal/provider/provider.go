@@ -4,10 +4,12 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -166,6 +168,106 @@ func Launch(account registry.Account, prompt string) error {
 // arguments (used to just open the account's normal interactive session).
 func LaunchSession(account registry.Account) error {
 	return launchThroughShell(account, "")
+}
+
+// NewSession is a fresh conversation to start on an account. The permission
+// fields carry the provider CLI's own values for the flag of the same name.
+type NewSession struct {
+	Dir            string
+	Prompt         string
+	PermissionMode string
+	Sandbox        string
+	AskForApproval string
+}
+
+// ErrInvalidOption marks a NewSession permission field the account's
+// provider does not have, or a value outside the allowlist.
+var ErrInvalidOption = errors.New("invalid launch option")
+
+// Values that switch every permission check off (bypassPermissions,
+// danger-full-access) are left out on purpose.
+var (
+	claudePermissionModes = []string{"acceptEdits", "auto", "dontAsk", "manual", "plan"}
+	codexSandboxModes     = []string{"read-only", "workspace-write"}
+	codexApprovalPolicies = []string{"on-request", "never"}
+)
+
+func newSessionArgs(account registry.Account, session NewSession) ([]string, error) {
+	options := []struct {
+		flag     string
+		provider string
+		allowed  []string
+		value    string
+	}{
+		{"--permission-mode", "claude", claudePermissionModes, session.PermissionMode},
+		{"--sandbox", "codex", codexSandboxModes, session.Sandbox},
+		{"--ask-for-approval", "codex", codexApprovalPolicies, session.AskForApproval},
+	}
+	var args []string
+	for _, option := range options {
+		if option.value == "" {
+			continue
+		}
+		if option.provider != account.Provider {
+			return nil, fmt.Errorf("%w: %s applies only to %s accounts; %s is a %s account", ErrInvalidOption,
+				option.flag, registry.ProviderNames[option.provider], account.ID, registry.ProviderNames[account.Provider])
+		}
+		if !slices.Contains(option.allowed, option.value) {
+			return nil, fmt.Errorf("%w: %s must be one of %s; got %q", ErrInvalidOption,
+				option.flag, strings.Join(option.allowed, ", "), option.value)
+		}
+		args = append(args, option.flag, option.value)
+	}
+	if session.Prompt != "" {
+		// "--" keeps a prompt that starts with "-" from being read as an option.
+		args = append(args, "--", session.Prompt)
+	}
+	return args, nil
+}
+
+// newSessionDir is strict where launchDir falls back: a caller that named a
+// directory must not land somewhere else.
+func newSessionDir(dir string) (string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("working directory is unavailable: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("working directory is not a directory: %s", dir)
+	}
+	return filepath.Abs(dir)
+}
+
+func prepareNewSession(account registry.Account, session NewSession) (dir string, args []string, err error) {
+	args, err = newSessionArgs(account, session)
+	if err != nil {
+		return "", nil, err
+	}
+	dir, err = newSessionDir(session.Dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := exec.LookPath(command(account)); err != nil {
+		return "", nil, fmt.Errorf("%s CLI is not installed: %w", command(account), err)
+	}
+	return dir, args, nil
+}
+
+// CheckNewSession reports why session cannot start on account. It changes
+// nothing and does not look at the account's login state.
+func CheckNewSession(account registry.Account, session NewSession) error {
+	_, _, err := prepareNewSession(account, session)
+	return err
+}
+
+// LaunchNew replaces the current process with the provider CLI opening a
+// fresh conversation for account in session.Dir.
+func LaunchNew(account registry.Account, session NewSession) error {
+	dir, args, err := prepareNewSession(account, session)
+	if err != nil {
+		return err
+	}
+	return launchThroughShell(account, dir, args...)
 }
 
 // ResumeSession replaces the current process with the provider CLI resuming

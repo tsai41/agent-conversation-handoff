@@ -15,12 +15,12 @@ Implementation, testing, release and install conventions live in `skills/develop
 
 ## Architecture
 
-`cmd/ach/main.go` parses subcommands (`menu` is the default, plus `h`/`quick-handoff`, `create`, `handoff`, `usage`, `accounts`, `uninstall`) and calls into `internal/`:
+`cmd/ach/main.go` parses subcommands (`menu` is the default, plus `h`/`quick-handoff`, `create`, `handoff`, `launch`, `usage`, `accounts`, `uninstall`) and calls into `internal/`:
 
 - `registry`: `accounts.json` with schema validation, a cross-process `flock` plus atomic writes, and account CRUD. A corrupt file is backed up and the run stops, never rewritten. Also owns shared-settings symlinks (`settings.go`) and the Claude `.claude.json` project-trust merge (`trust.go`). `DisplayOrder`/`Rows` define the one account order every list uses.
 - `session`: finds Claude (`<home>/projects/<project-id>/*.jsonl`) and Codex (`<home>/sessions/**`, matched by recorded cwd) conversations for a project, and looks a conversation up by id fragment across an account. `ErrNoSessions` separates "nothing to list" from "could not read".
 - `handoff`: snapshots a source JSONL into `<project>/.agent-handoffs/<id>/` (`source.jsonl`, `transcript.md`, `manifest.json`), built in a private temp dir and published atomically. The source session is only read.
-- `provider`: `syscall.Exec`s into `claude`/`codex` with the account's `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, through the user's shell so project wrappers still apply; also cached auth checks. Launching never returns on success.
+- `provider`: `syscall.Exec`s into `claude`/`codex` with the account's `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, through the user's shell so project wrappers still apply; also cached auth checks. Launching never returns on success. `LaunchNew` is the strict variant behind `ach launch` (`cmd/ach/launch.go`), the non-interactive entry for automation: a fresh conversation on one named account, with an allowlist of permission flags per provider and no fallback directory. `ach launch` reads no conversation and writes no file, so it uses `registry.Peek` and the uncached `AuthStatus`; exit 2 is a wrong call, exit 1 anything else.
 - `menu`: every interactive flow, driven by `fzf` subprocesses (`pickKey`, `pickSession`, `readLine`). Flows are step loops where `errCancelled` (ESC) steps back one level: a sub-flow returns it and its caller re-opens its own picker, so a new flow does the same rather than exiting. `warn` reports a correctable failure and keeps the current picker open. Every picker goes through `fzfArgs`; the path bar comes from `breadcrumb` and its ESC hint from `escHint`, so a new level adds a crumb constant instead of literal text. Paths shown on screen go through `displayPath` (`~/...`); the registry keeps full paths.
 - `usage`: reads quota snapshot files written by `ach usage record` (run from a status line) and renders the 查看用量 table. It never calls an API.
 - `uninstall`: removes only what ach created.
