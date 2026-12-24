@@ -110,6 +110,10 @@ func launchDir(dir string) (string, error) {
 		}
 		fmt.Fprintf(os.Stderr, "recorded directory %s is gone; resuming from current directory\n", dir)
 	}
+	return currentDir()
+}
+
+func currentDir() (string, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("current directory unavailable: %w", err)
@@ -117,15 +121,17 @@ func launchDir(dir string) (string, error) {
 	return cwd, nil
 }
 
-func launchThroughShell(account registry.Account, dir string, args ...string) error {
+func launchThroughShell(account registry.Account, cwd string, args ...string) error {
 	env, err := environment(account)
 	if err != nil {
 		return err
 	}
-	cwd, err := launchDir(dir)
-	if err != nil {
-		return err
-	}
+	return execLaunchScript(account, env, cwd, shellLaunchArgs(command(account), args...))
+}
+
+// execLaunchScript replaces the current process with a login zsh running
+// shellArgs. cwd is final: the script stops if it cannot enter it.
+func execLaunchScript(account registry.Account, env []string, cwd string, shellArgs []string) error {
 	home, err := filepath.Abs(account.Home)
 	if err != nil {
 		return err
@@ -144,8 +150,7 @@ func launchThroughShell(account registry.Account, dir string, args ...string) er
 	env = setEnv(env, "ACH_LAUNCH_PROVIDER", account.Provider)
 	env = setEnv(env, "ACH_LAUNCH_HOME", home)
 	env = setEnv(env, "ACH_LAUNCH_DEFAULT_CLAUDE_HOME", defaultClaudeHome)
-	providerCommand := command(account)
-	if _, err := exec.LookPath(providerCommand); err != nil {
+	if _, err := exec.LookPath(command(account)); err != nil {
 		return err
 	}
 	shell, err := exec.LookPath("zsh")
@@ -153,21 +158,29 @@ func launchThroughShell(account registry.Account, dir string, args ...string) er
 		return fmt.Errorf("zsh is required: %w", err)
 	}
 	fmt.Println(launchBanner(account))
-	return syscall.Exec(shell, shellLaunchArgs(providerCommand, args...), env)
+	return syscall.Exec(shell, shellArgs, env)
 }
 
 // Launch replaces the current process with the provider CLI, passing prompt
 // as its single argument (used to point a freshly-handed-off session at its
 // transcript).
 func Launch(account registry.Account, prompt string) error {
+	cwd, err := currentDir()
+	if err != nil {
+		return err
+	}
 	// "--" keeps a wrapper's variadic options (claude --add-dir) from consuming the prompt.
-	return launchThroughShell(account, "", "--", prompt)
+	return launchThroughShell(account, cwd, "--", prompt)
 }
 
 // LaunchSession replaces the current process with the provider CLI, no
 // arguments (used to just open the account's normal interactive session).
 func LaunchSession(account registry.Account) error {
-	return launchThroughShell(account, "")
+	cwd, err := currentDir()
+	if err != nil {
+		return err
+	}
+	return launchThroughShell(account, cwd)
 }
 
 // NewSession is a fresh conversation to start on an account. The permission
@@ -225,6 +238,86 @@ func newSessionArgs(account registry.Account, session NewSession) ([]string, err
 	return args, nil
 }
 
+// Variables that make the provider CLI use a credential, provider or
+// endpoint other than the login stored in the account home. Claude names
+// are from its documented authentication precedence and environment
+// variable list; the Codex ones are read by the installed CLI.
+var (
+	claudeIdentityEnv = []string{
+		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
+		"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+		"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
+		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+		"ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+	}
+	codexIdentityEnv = []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"}
+)
+
+func identityEnv(account registry.Account) []string {
+	if account.Provider == "claude" {
+		return claudeIdentityEnv
+	}
+	return codexIdentityEnv
+}
+
+// newSessionEnvironment is environment without the inherited variables that
+// would outrank the account home's own login. dropped names the ones removed.
+func newSessionEnvironment(account registry.Account) (env []string, dropped []string, err error) {
+	env, err = environment(account)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, name := range identityEnv(account) {
+		if _, inherited := os.LookupEnv(name); inherited {
+			dropped = append(dropped, name)
+			env = removeEnv(env, name)
+		}
+	}
+	return env, dropped, nil
+}
+
+// newSessionShellArgs is shellLaunchArgs for a launch that must end up on the
+// named account or not start. After the startup files it pins the account
+// home read-only, drops the identity variables again, and refuses a wrapper
+// function that mentions any of them, since what it does with them cannot
+// be checked.
+func newSessionShellArgs(providerCommand string, args ...string) []string {
+	const launchScript = `ach_stop() {
+  builtin print -u2 -r -- "ach: $1; nothing was started"
+  builtin exit 1
+}
+builtin cd -- "$ACH_LAUNCH_CWD" || ach_stop "working directory is gone: $ACH_LAUNCH_CWD"
+ach_home_var=CODEX_HOME
+if [[ "$ACH_LAUNCH_PROVIDER" == "claude" ]]; then
+  ach_home_var=CLAUDE_CONFIG_DIR
+fi
+if [[ "$ACH_LAUNCH_PROVIDER" == "claude" && "$ACH_LAUNCH_DEFAULT_CLAUDE_HOME" == "1" ]]; then
+  builtin unset CLAUDE_CONFIG_DIR
+  [[ -v CLAUDE_CONFIG_DIR ]] && ach_stop "a shell startup file locks CLAUDE_CONFIG_DIR, so the target account cannot be confirmed"
+else
+  builtin typeset -grx "$ach_home_var=$ACH_LAUNCH_HOME" || ach_stop "a shell startup file locks $ach_home_var, so the target account cannot be confirmed"
+fi
+for ach_name in ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
+  if [[ -v $ach_name ]]; then
+    builtin print -u2 -r -- "ach: ignoring $ach_name set by a shell startup file"
+    builtin unset $ach_name
+    [[ -v $ach_name ]] && ach_stop "a shell startup file locks $ach_name, so the target account cannot be confirmed"
+  fi
+done
+if (( ${+functions[$1]} )); then
+  for ach_name in $ach_home_var ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
+    if [[ "${functions[$1]}" == *$ach_name* ]]; then
+      ach_stop "the $1 shell function mentions $ach_name, so the target account cannot be confirmed"
+    fi
+  done
+fi
+builtin unset ACH_LAUNCH_CWD ACH_LAUNCH_PROVIDER ACH_LAUNCH_HOME ACH_LAUNCH_DEFAULT_CLAUDE_HOME ACH_LAUNCH_IDENTITY_ENV ach_name ach_home_var
+builtin unfunction ach_stop
+"$@"`
+	return append([]string{"zsh", "-lic", launchScript, "ach-launch", providerCommand}, args...)
+}
+
 // newSessionDir is strict where launchDir falls back: a caller that named a
 // directory must not land somewhere else.
 func newSessionDir(dir string) (string, error) {
@@ -253,6 +346,10 @@ func prepareNewSession(account registry.Account, session NewSession) (dir string
 	return dir, args, nil
 }
 
+// afterNewSessionCheck lets a test change the world between the checks and
+// the exec.
+var afterNewSessionCheck func()
+
 // CheckNewSession reports why session cannot start on account. It changes
 // nothing and does not look at the account's login state.
 func CheckNewSession(account registry.Account, session NewSession) error {
@@ -267,7 +364,18 @@ func LaunchNew(account registry.Account, session NewSession) error {
 	if err != nil {
 		return err
 	}
-	return launchThroughShell(account, dir, args...)
+	env, dropped, err := newSessionEnvironment(account)
+	if err != nil {
+		return err
+	}
+	if len(dropped) > 0 {
+		fmt.Fprintf(os.Stderr, "ach: ignoring %s for this launch; %s uses the login stored in its own home\n", strings.Join(dropped, ", "), account.ID)
+	}
+	if afterNewSessionCheck != nil {
+		afterNewSessionCheck()
+	}
+	env = setEnv(env, "ACH_LAUNCH_IDENTITY_ENV", strings.Join(identityEnv(account), " "))
+	return execLaunchScript(account, env, dir, newSessionShellArgs(command(account), args...))
 }
 
 // ResumeSession replaces the current process with the provider CLI resuming
@@ -282,7 +390,11 @@ func ResumeSession(account registry.Account, sessionID, dir string) error {
 	if account.Provider == "codex" {
 		args = []string{"resume", sessionID}
 	}
-	return launchThroughShell(account, dir, args...)
+	cwd, err := launchDir(dir)
+	if err != nil {
+		return err
+	}
+	return launchThroughShell(account, cwd, args...)
 }
 
 // launchBanner is the one line left in the terminal's scrollback above a
@@ -326,6 +438,23 @@ func AuthStatus(account registry.Account) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return authStatus(account, env)
+}
+
+// NewSessionAuthStatus is AuthStatus with the environment LaunchNew uses, so
+// an inherited API key or token cannot stand in for the account's own login.
+func NewSessionAuthStatus(account registry.Account) (bool, error) {
+	if _, err := exec.LookPath(command(account)); err != nil {
+		return false, err
+	}
+	env, _, err := newSessionEnvironment(account)
+	if err != nil {
+		return false, err
+	}
+	return authStatus(account, env)
+}
+
+func authStatus(account registry.Account, env []string) (bool, error) {
 	var args []string
 	if account.Provider == "claude" {
 		args = []string{"auth", "status"}
@@ -336,7 +465,7 @@ func AuthStatus(account registry.Account) (bool, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command(account), args...)
 	cmd.Env = env
-	err = cmd.Run()
+	err := cmd.Run()
 	if ctx.Err() == context.DeadlineExceeded {
 		return false, nil
 	}

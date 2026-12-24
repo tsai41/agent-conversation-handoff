@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -15,8 +16,11 @@ const launchUsage = "usage: ach launch --account-id <id> [--cwd dir] [--prompt t
 	"[--permission-mode mode] [--sandbox mode] [--ask-for-approval policy] [--registry path]"
 
 // The prompt reaches the provider CLI as one argument, and macOS caps the
-// whole argument list plus environment at 1 MiB.
+// whole argument list plus environment at 1 MiB. The limit counts the bytes
+// given, before trimming, so the read itself is bounded.
 const maxPromptBytes = 64 * 1024
+
+var errPromptTooLarge = fmt.Errorf("prompt is larger than %d bytes; put the detail in a file and name that file in a short prompt", maxPromptBytes)
 
 var errLaunchUsage = errors.New("invalid launch call")
 
@@ -28,16 +32,30 @@ func launchExitCode(err error) int {
 }
 
 func launchPrompt(inline, file string) (string, error) {
-	if file == "" {
-		return inline, nil
+	prompt := inline
+	if file != "" {
+		opened, err := os.Open(file)
+		if err != nil {
+			return "", fmt.Errorf("prompt file is unreadable: %w", err)
+		}
+		defer opened.Close()
+		raw, err := io.ReadAll(io.LimitReader(opened, maxPromptBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("prompt file is unreadable: %w", err)
+		}
+		if len(raw) > maxPromptBytes {
+			return "", errPromptTooLarge
+		}
+		prompt = strings.TrimSpace(string(raw))
+		if prompt == "" {
+			return "", fmt.Errorf("prompt file is empty: %s", file)
+		}
 	}
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		return "", fmt.Errorf("prompt file is unreadable: %w", err)
+	if len(prompt) > maxPromptBytes {
+		return "", errPromptTooLarge
 	}
-	prompt := strings.TrimSpace(string(raw))
-	if prompt == "" {
-		return "", fmt.Errorf("prompt file is empty: %s", file)
+	if strings.ContainsRune(prompt, 0) {
+		return "", fmt.Errorf("prompt contains a NUL byte")
 	}
 	return prompt, nil
 }
@@ -95,15 +113,9 @@ func runLaunch(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(session.Prompt) > maxPromptBytes {
-		return fmt.Errorf("prompt is larger than %d bytes; put the detail in a file and name that file in a short prompt", maxPromptBytes)
-	}
-	if strings.ContainsRune(session.Prompt, 0) {
-		return fmt.Errorf("prompt contains a NUL byte")
-	}
 	// Uncached on purpose: the cached check would write auth-cache.json and
 	// could report a login from five minutes ago.
-	authenticated, err := provider.AuthStatus(account)
+	authenticated, err := provider.NewSessionAuthStatus(account)
 	if err != nil {
 		return err
 	}

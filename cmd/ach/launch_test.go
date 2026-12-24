@@ -13,19 +13,22 @@ import (
 )
 
 // fakeProviderScript stands in for claude and codex. It answers the auth
-// status subcommands, and for anything else records how it was started into
-// record/launch, one file per argument so a multi-line prompt stays exact.
+// status subcommands, where an inherited ANTHROPIC_API_KEY counts as logged
+// in the way it does for the real claude, and for anything else records how
+// it was started into record/launch, one file per argument so a multi-line
+// prompt stays exact.
 func fakeProviderScript(record string) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 record=%q
 if [ "$1 $2" = 'auth status' ] || [ "$1 $2" = 'login status' ]; then
-  [ -e "$record/unauthenticated" ] && exit 1
+  [ -e "$record/unauthenticated" ] && [ -z "$ANTHROPIC_API_KEY" ] && exit 1
   exit 0
 fi
 mkdir -p "$record/launch"
 printf '%%s' "${0##*/}" > "$record/launch/command"
 printf '%%s' "${CLAUDE_CONFIG_DIR-<unset>}" > "$record/launch/claude-home"
 printf '%%s' "${CODEX_HOME-<unset>}" > "$record/launch/codex-home"
+printf '%%s' "${ANTHROPIC_API_KEY-<unset>}" > "$record/launch/api-key"
 pwd -P > "$record/launch/pwd"
 printf '%%s' "$#" > "$record/launch/argc"
 i=0
@@ -45,6 +48,8 @@ type launchFixture struct {
 	customClaude string
 	archivedHome string
 	codexHome    string
+	// callerEnv is added to the environment ach is run with.
+	callerEnv []string
 }
 
 func newLaunchFixture(t *testing.T) launchFixture {
@@ -95,6 +100,7 @@ func (f launchFixture) run(t *testing.T, binary, path string, args ...string) (o
 	cmd := exec.Command(binary, append([]string{"launch", "--registry", f.registryPath}, args...)...)
 	cmd.Dir = f.project
 	cmd.Env = append(os.Environ(), "HOME="+f.home, "PATH="+path, "CLAUDE_CONFIG_DIR=/wrong", "CODEX_HOME=/wrong")
+	cmd.Env = append(cmd.Env, f.callerEnv...)
 	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	switch {
@@ -410,6 +416,28 @@ func TestLaunchFailsBeforeStartingTheProvider(t *testing.T) {
 			wantStderr:   "prompt is larger than 65536 bytes",
 		},
 		{
+			name: "a prompt file over the limit that is mostly whitespace",
+			args: []string{"--account-id", "claude-2", "--prompt-file", "{project}/../prompt.txt"},
+			setup: func(t *testing.T, f launchFixture) {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(f.project), "prompt.txt"), []byte("short prompt"+strings.Repeat(" \n", 40*1024)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantExitCode: 1,
+			wantStderr:   "prompt is larger than 65536 bytes",
+		},
+		{
+			name: "a prompt file far over the limit",
+			args: []string{"--account-id", "claude-2", "--prompt-file", "{project}/../prompt.txt"},
+			setup: func(t *testing.T, f launchFixture) {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(f.project), "prompt.txt"), []byte(strings.Repeat("x", 8*1024*1024)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantExitCode: 1,
+			wantStderr:   "prompt is larger than 65536 bytes",
+		},
+		{
 			name: "a missing registry",
 			args: []string{"--account-id", "claude-2"},
 			setup: func(t *testing.T, f launchFixture) {
@@ -480,4 +508,51 @@ func TestLaunchFailsBeforeStartingTheProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An API key in the caller's environment makes the real `claude auth status`
+// report logged in on a home with no login, and outranks the home's login in
+// a session. Neither may happen for a launch that names an account.
+func TestLaunchKeepsAnInheritedAPIKeyOutOfTheLoginCheckAndTheSession(t *testing.T) {
+	binary := buildAch(t)
+
+	t.Run("the account's own login is what the check reads", func(t *testing.T) {
+		f := newLaunchFixture(t)
+		f.callerEnv = []string{"ANTHROPIC_API_KEY=fake-key-for-test"}
+		if err := os.WriteFile(filepath.Join(f.record, "unauthenticated"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		out, exitCode := f.run(t, binary, f.fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"), "--account-id", "claude-2")
+
+		if exitCode != 1 || !strings.Contains(out, "account is not authenticated: claude-2") {
+			t.Errorf("want exit 1 and a not-authenticated error, got %d\n%s", exitCode, out)
+		}
+		if _, err := os.Stat(filepath.Join(f.record, "launch")); !os.IsNotExist(err) {
+			t.Errorf("the provider CLI was launched anyway (stat err: %v)", err)
+		}
+	})
+
+	t.Run("the session starts without the key", func(t *testing.T) {
+		f := newLaunchFixture(t)
+		f.callerEnv = []string{"ANTHROPIC_API_KEY=fake-key-for-test"}
+
+		out, exitCode := f.run(t, binary, f.fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"), "--account-id", "claude-2")
+
+		if exitCode != 0 {
+			t.Fatalf("want exit 0, got %d\n%s", exitCode, out)
+		}
+		if got := f.recorded(t, "api-key"); got != "<unset>" {
+			t.Errorf("ANTHROPIC_API_KEY reached the provider CLI")
+		}
+		if got := f.recorded(t, "claude-home"); got != f.customClaude {
+			t.Errorf("CLAUDE_CONFIG_DIR = %q, want %q", got, f.customClaude)
+		}
+		if !strings.Contains(out, "ach: ignoring ANTHROPIC_API_KEY for this launch; claude-2 uses the login stored in its own home") {
+			t.Errorf("the dropped variable is not named:\n%s", out)
+		}
+		if strings.Contains(out, "fake-key-for-test") {
+			t.Errorf("the output shows the key value:\n%s", out)
+		}
+	})
 }
