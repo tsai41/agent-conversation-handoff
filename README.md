@@ -21,6 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/tsai41/agent-conversation-handoff/m
 - Claude ↔ Claude、Claude ↔ Codex、Codex ↔ Codex 都能接續對話，使用同一套流程。
 - 接續對話前使用 provider 官方 CLI 驗證目標帳號登入狀態。
 - 新增帳號時可選擇與既有帳號共用同一份設定檔，之後改一次就全部生效。
+- 在選單裡查看各 Claude 帳號的 5 小時與 7 天用量，資料來自 status line 寫下的 snapshot 檔。
 - alias 僅供選單辨識，不接觸 token、Keychain 或認證內容。
 
 ## 前置需求
