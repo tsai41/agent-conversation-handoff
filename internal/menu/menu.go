@@ -647,7 +647,7 @@ func finishManualHandoff(registryPath, sourceID, targetID string, labels map[str
 	fmt.Printf("接手方向：「%s」→「%s」\n", labels[sourceID], labels[targetID])
 	if match.CWD != "" {
 		if resolved := resolvePath(project); match.CWD != resolved {
-			fmt.Printf("注意：這個對話原本在 %s 進行，交接資料會建立在 %s。\n", match.CWD, resolved)
+			fmt.Printf("注意：這個對話原本在 %s 進行，對話快照會建立在 %s。\n", match.CWD, resolved)
 		}
 	}
 	return RegistryHandoff(registryPath, sourceID, targetID, match.Path, project, true)
