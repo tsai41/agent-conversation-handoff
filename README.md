@@ -165,13 +165,22 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 - Claude：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN`、`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`、`ANTHROPIC_PROFILE`、`ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_CUSTOM_HEADERS`，以及 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_VERTEX`、`CLAUDE_CODE_USE_FOUNDRY`、`CLAUDE_CODE_USE_MANTLE`、`CLAUDE_CODE_USE_ANTHROPIC_AWS`、`CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`。
 - Codex：`CODEX_ACCESS_TOKEN`、`CODEX_API_KEY`、`OPENAI_API_KEY`。
 
-不論這些變數來自呼叫端的環境，還是 shell 啟動檔（`.zprofile`、`.zshrc`），都會被拿掉，並在 stderr 印出變數名稱（不印內容）。帳號目錄變數（`CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`）在啟動檔跑完後重設並鎖定。
+不論這些變數來自呼叫端的環境，還是 shell 啟動檔（`.zprofile`、`.zshrc`），都會被拿掉，並在 stderr 印出變數名稱（不印內容）。帳號目錄變數（`CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`）在啟動檔跑完後重設；預設的 `~/.claude` 帳號則是清除 `CLAUDE_CONFIG_DIR`。
 
-無法確認身分時會停止，不啟動 provider CLI：`claude` 或 `codex` 是 shell function 且內容提到上述任一變數或帳號目錄變數，或啟動檔把這些變數設成唯讀。對話裡若需要這些變數，請在對話開始後自行設定。
+`ach launch` 對 shell 包裝的支援範圍：
 
-`ach` 管不到的部分：`PATH` 上名為 `claude`／`codex` 的包裝腳本自行改環境、wrapper 呼叫的其他 function 用 `env` 帶入變數、帳號目錄設定檔裡的 `apiKeyHelper`、不在帳號目錄內的 Anthropic profile 與 gateway 登入。第一次使用請在對話裡用 `/status` 確認帳號。
+| 情況 | 結果 |
+| --- | --- |
+| `claude`／`codex` 是 `PATH` 上的一般指令 | 啟動，環境就是上面整理過的那一份 |
+| 啟動檔匯出別的帳號目錄或上述變數 | 啟動，值被改回或拿掉 |
+| `claude`／`codex` 有 alias | 啟動，alias 不套用 |
+| `claude`／`codex` 是 shell function，不論內容 | 停止，不啟動 |
+| 啟動檔把帳號目錄變數或上述變數設成唯讀 | 停止，不啟動 |
+| `PATH` 上的 `claude`／`codex` 是自行改環境的包裝腳本 | 偵測不到，照腳本的設定啟動 |
 
-失敗時不會啟動 provider CLI，原因印在 stderr：結束碼 `2` 是呼叫方式有誤（缺參數、參數不適用該帳號），`1` 是其餘情況（帳號未登記、未登入、目錄或 CLI 不存在等）。
+shell function 一律停止，是因為 function 可以呼叫其他 function、用 `local -x` 蓋過唯讀變數，或透過 `env` 帶入變數，`ach` 沒辦法確認它最後用哪個帳號。要用 `ach launch`，請把該 provider 的 function 包裝移除或改名；選單和其他入口仍照原樣套用包裝。對話裡若需要被拿掉的變數，請在對話開始後自行設定。
+
+以下 `ach` 管不到，也沒有測試涵蓋：帳號目錄設定檔裡的 `apiKeyHelper`、不在帳號目錄內的 Anthropic profile 與 gateway 登入、啟動檔設定的 `DEBUG` trap、啟動檔用 `hash` 改掉的指令路徑。第一次使用請在對話裡用 `/status` 確認帳號。
 
 ## 對話快照
 

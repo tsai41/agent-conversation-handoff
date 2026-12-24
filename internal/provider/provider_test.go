@@ -254,6 +254,9 @@ type launchNewCase struct {
 	zshrc            string
 	callerEnv        []string
 	removeAfterCheck bool
+	// wrapperScript replaces the claude on PATH with this script; the
+	// recording fake stays reachable as claude-real.
+	wrapperScript string
 }
 
 type launchNewResult struct {
@@ -294,6 +297,15 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 	}
 	for _, name := range []string{"claude", "codex"} {
 		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte(identityProbeScript(record)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tc.wrapperScript != "" {
+		if err := os.Rename(filepath.Join(fakeBin, "claude"), filepath.Join(fakeBin, "claude-real")); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := strings.ReplaceAll(tc.wrapperScript, "{wrong}", filepath.Join(root, "wrong"))
+		if err := os.WriteFile(filepath.Join(fakeBin, "claude"), []byte(wrapper), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -400,13 +412,12 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 			},
 		},
 		{
-			name: "a wrapper function that leaves the identity alone",
+			name: "an alias for the provider command is not applied",
 			tc: launchNewCase{
 				provider: "claude",
-				zshrc:    "claude() { command claude --add-dir /extra \"$@\" }\n",
+				zshrc:    "alias claude='CLAUDE_CONFIG_DIR={wrong} ANTHROPIC_API_KEY=fake-key-from-alias claude --from-alias'\n",
 			},
-			homeVar:  "CLAUDE_CONFIG_DIR",
-			wantArgs: "--add-dir /extra",
+			homeVar: "CLAUDE_CONFIG_DIR",
 		},
 	}
 	for _, tt := range tests {
@@ -452,6 +463,8 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 }
 
 func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
+	const claudeFunction = "ach: claude is a shell function here, so the target account cannot be confirmed; nothing was started"
+	const codexFunction = "ach: codex is a shell function here, so the target account cannot be confirmed; nothing was started"
 	tests := []struct {
 		name       string
 		tc         launchNewCase
@@ -463,7 +476,7 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "claude",
 				zshrc:    "claude() { CLAUDE_CONFIG_DIR={wrong} command claude \"$@\" }\n",
 			},
-			wantStderr: "ach: the claude shell function mentions CLAUDE_CONFIG_DIR, so the target account cannot be confirmed; nothing was started",
+			wantStderr: claudeFunction,
 		},
 		{
 			name: "a wrapper function that passes a key through env",
@@ -471,7 +484,7 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "claude",
 				zshrc:    "claude() { env ANTHROPIC_API_KEY=fake-key-from-wrapper claude \"$@\" }\n",
 			},
-			wantStderr: "ach: the claude shell function mentions ANTHROPIC_API_KEY, so the target account cannot be confirmed; nothing was started",
+			wantStderr: claudeFunction,
 		},
 		{
 			name: "a codex wrapper function that picks its own home",
@@ -479,7 +492,7 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "codex",
 				zshrc:    "codex() { CODEX_HOME={wrong} command codex \"$@\" }\n",
 			},
-			wantStderr: "ach: the codex shell function mentions CODEX_HOME, so the target account cannot be confirmed; nothing was started",
+			wantStderr: codexFunction,
 		},
 		{
 			name: "a wrapper whose helper function switches the account home",
@@ -487,7 +500,57 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "claude",
 				zshrc:    "pick_account() { export CLAUDE_CONFIG_DIR={wrong} }\nclaude() { pick_account && command claude \"$@\" }\n",
 			},
-			wantStderr: "read-only variable: CLAUDE_CONFIG_DIR",
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "the default home with a wrapper whose helper function names another home",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "pick_account() { export CLAUDE_CONFIG_DIR={wrong} }\nclaude() { pick_account; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a wrapper whose helper function shadows the locked account home",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "run_as_other() { local -x CLAUDE_CONFIG_DIR={wrong}; command claude \"$@\" }\nclaude() { run_as_other \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a wrapper whose helper function exports a key again",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "load_key() { export ANTHROPIC_API_KEY=fake-key-from-helper }\nclaude() { load_key; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "the default home with a wrapper whose helper function exports a key again",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "load_key() { export ANTHROPIC_API_KEY=fake-key-from-helper }\nclaude() { load_key; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a codex wrapper whose helper function exports a token again",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "load_token() { export CODEX_ACCESS_TOKEN=fake-token-from-helper }\ncodex() { load_token; command codex \"$@\" }\n",
+			},
+			wantStderr: codexFunction,
+		},
+		{
+			name: "a wrapper function that leaves the identity alone",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "claude() { command claude --add-dir /extra \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
 		},
 		{
 			name: "a startup file that locks another account home",
@@ -496,6 +559,23 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				zshrc:    "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
 			},
 			wantStderr: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name: "the default home with a startup file that locks another account home",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
+			},
+			wantStderr: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name: "a startup file that locks a key",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "typeset -rx ANTHROPIC_API_KEY=fake-key-from-startup\n",
+			},
+			wantStderr: "ANTHROPIC_API_KEY",
 		},
 		{
 			name:       "a working directory removed after the checks passed",
@@ -516,7 +596,26 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 			if !strings.Contains(got.stderr, tt.wantStderr) {
 				t.Errorf("stderr does not contain %q:\n%s", tt.wantStderr, got.stderr)
 			}
+			if strings.Contains(got.stderr, "fake-") {
+				t.Errorf("stderr shows a credential value:\n%s", got.stderr)
+			}
 		})
+	}
+}
+
+// This pins a limit, not a guarantee: ach hands the right environment to
+// whatever "claude" is on PATH and cannot see what a wrapper script does next.
+func TestLaunchNewCannotSeeInsideAWrapperScriptOnPath(t *testing.T) {
+	got := runLaunchNew(t, launchNewCase{
+		provider:      "claude",
+		wrapperScript: "#!/usr/bin/env bash\nCLAUDE_CONFIG_DIR={wrong} ANTHROPIC_API_KEY=fake-key-from-script exec claude-real \"$@\"\n",
+	})
+
+	if got.exitCode != 0 || got.launched == nil {
+		t.Fatalf("the wrapper script was not run (exit %d):\n%s", got.exitCode, got.stderr)
+	}
+	if got.launched["CLAUDE_CONFIG_DIR"] == got.accountHome || got.launched["ANTHROPIC_API_KEY"] == "<unset>" {
+		t.Errorf("the wrapper script's changes did not reach the provider CLI, so the documented limit is out of date: %v", got.launched)
 	}
 }
 

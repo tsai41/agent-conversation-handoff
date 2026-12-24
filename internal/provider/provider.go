@@ -278,10 +278,11 @@ func newSessionEnvironment(account registry.Account) (env []string, dropped []st
 }
 
 // newSessionShellArgs is shellLaunchArgs for a launch that must end up on the
-// named account or not start. After the startup files it pins the account
-// home read-only, drops the identity variables again, and refuses a wrapper
-// function that mentions any of them, since what it does with them cannot
-// be checked.
+// named account or not start. After the startup files it sets the account
+// home and drops the identity variables again. It then stops if the provider
+// command is a shell function: a function can call helpers, shadow a
+// read-only name with "local -x" or go through env, so no lock taken here
+// holds once it runs. An external command runs with exactly this environment.
 func newSessionShellArgs(providerCommand string, args ...string) []string {
 	const launchScript = `ach_stop() {
   builtin print -u2 -r -- "ach: $1; nothing was started"
@@ -306,11 +307,7 @@ for ach_name in ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
   fi
 done
 if (( ${+functions[$1]} )); then
-  for ach_name in $ach_home_var ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
-    if [[ "${functions[$1]}" == *$ach_name* ]]; then
-      ach_stop "the $1 shell function mentions $ach_name, so the target account cannot be confirmed"
-    fi
-  done
+  ach_stop "$1 is a shell function here, so the target account cannot be confirmed"
 fi
 builtin unset ACH_LAUNCH_CWD ACH_LAUNCH_PROVIDER ACH_LAUNCH_HOME ACH_LAUNCH_DEFAULT_CLAUDE_HOME ACH_LAUNCH_IDENTITY_ENV ach_name ach_home_var
 builtin unfunction ach_stop
