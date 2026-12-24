@@ -156,7 +156,7 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 
 `--prompt-file` 只是換一種方式給內容：檔案內容和 `--prompt` 一樣會成為 provider CLI 的命令列參數，同一台機器上的 `ps` 看得到。敏感內容不要放進 prompt，改成一句短指令加上檔案路徑（例如「讀 `/path/to/task.md` 後照做」），讓對話自己去讀檔。
 
-啟動前會用 provider 官方 CLI 即時驗證登入狀態，未登入就停止，請先從選單的帳號設定登入。這個入口不讀任何對話紀錄、不建立交接資料、不 `resume`，也不寫入 registry 或其他設定檔。
+啟動前會用 provider 官方 CLI 即時驗證登入狀態，未登入就停止，請先從選單的帳號設定登入。這個入口不讀任何對話紀錄、不建立對話快照、不 `resume`，也不寫入 registry 或其他設定檔。
 
 ### 確保用的是指定帳號
 
