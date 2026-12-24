@@ -247,11 +247,15 @@ var (
 		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
 		"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
 		"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
-		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-		"ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+		"CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+		"ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
 	}
-	codexIdentityEnv = []string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"}
+	codexIdentityEnv = []string{
+		"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY",
+		"OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+	}
 )
 
 func identityEnv(account registry.Account) []string {
@@ -281,10 +285,14 @@ func newSessionEnvironment(account registry.Account) (env []string, dropped []st
 // named account or not start. After the startup files it sets the account
 // home and drops the identity variables again. It then stops if the provider
 // command is a shell function: a function can call helpers, shadow a
-// read-only name with "local -x" or go through env, so no lock taken here
+// read-only name with "local -x" or go through env, so nothing set here
 // holds once it runs. An external command runs with exactly this environment.
+//
+// no_check_jobs comes first: with a terminal and a job left running by a
+// startup file, zsh otherwise refuses the first exit and ends with status 0.
 func newSessionShellArgs(providerCommand string, args ...string) []string {
-	const launchScript = `ach_stop() {
+	const launchScript = `builtin setopt no_check_jobs
+ach_stop() {
   builtin print -u2 -r -- "ach: $1; nothing was started"
   builtin exit 1
 }
@@ -293,17 +301,20 @@ ach_home_var=CODEX_HOME
 if [[ "$ACH_LAUNCH_PROVIDER" == "claude" ]]; then
   ach_home_var=CLAUDE_CONFIG_DIR
 fi
+for ach_name in $ach_home_var ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
+  if [[ "${(tP)ach_name}" == *readonly* ]]; then
+    ach_stop "a shell startup file made $ach_name read-only, so the target account cannot be confirmed"
+  fi
+done
 if [[ "$ACH_LAUNCH_PROVIDER" == "claude" && "$ACH_LAUNCH_DEFAULT_CLAUDE_HOME" == "1" ]]; then
   builtin unset CLAUDE_CONFIG_DIR
-  [[ -v CLAUDE_CONFIG_DIR ]] && ach_stop "a shell startup file locks CLAUDE_CONFIG_DIR, so the target account cannot be confirmed"
 else
-  builtin typeset -grx "$ach_home_var=$ACH_LAUNCH_HOME" || ach_stop "a shell startup file locks $ach_home_var, so the target account cannot be confirmed"
+  builtin export "$ach_home_var=$ACH_LAUNCH_HOME"
 fi
 for ach_name in ${(s: :)ACH_LAUNCH_IDENTITY_ENV}; do
   if [[ -v $ach_name ]]; then
     builtin print -u2 -r -- "ach: ignoring $ach_name set by a shell startup file"
     builtin unset $ach_name
-    [[ -v $ach_name ]] && ach_stop "a shell startup file locks $ach_name, so the target account cannot be confirmed"
   fi
 done
 if (( ${+functions[$1]} )); then

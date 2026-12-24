@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -416,6 +417,36 @@ func TestLaunchFailsBeforeStartingTheProvider(t *testing.T) {
 			wantStderr:   "prompt is larger than 65536 bytes",
 		},
 		{
+			name:         "an inline prompt over the limit",
+			args:         []string{"--account-id", "claude-2", "--prompt", strings.Repeat("x", 64*1024+1)},
+			wantExitCode: 1,
+			wantStderr:   "prompt is larger than 65536 bytes",
+		},
+		{
+			name:         "an empty prompt file path, as an unset variable leaves it",
+			args:         []string{"--account-id", "claude-2", "--prompt-file", ""},
+			wantExitCode: 2,
+			wantStderr:   "invalid launch call: --prompt-file was given an empty value",
+		},
+		{
+			name:         "an empty inline prompt",
+			args:         []string{"--account-id", "claude-2", "--prompt", ""},
+			wantExitCode: 2,
+			wantStderr:   "invalid launch call: --prompt was given an empty value",
+		},
+		{
+			name:         "an empty permission mode",
+			args:         []string{"--account-id", "claude-2", "--permission-mode", ""},
+			wantExitCode: 2,
+			wantStderr:   "invalid launch call: --permission-mode was given an empty value",
+		},
+		{
+			name:         "an empty sandbox mode",
+			args:         []string{"--account-id", "codex-1", "--sandbox", ""},
+			wantExitCode: 2,
+			wantStderr:   "invalid launch call: --sandbox was given an empty value",
+		},
+		{
 			name: "a prompt file over the limit that is mostly whitespace",
 			args: []string{"--account-id", "claude-2", "--prompt-file", "{project}/../prompt.txt"},
 			setup: func(t *testing.T, f launchFixture) {
@@ -555,4 +586,33 @@ func TestLaunchKeepsAnInheritedAPIKeyOutOfTheLoginCheckAndTheSession(t *testing.
 			t.Errorf("the output shows the key value:\n%s", out)
 		}
 	})
+}
+
+// endlessPrompt hands out bytes forever, as /dev/zero would, and fails the
+// read once far more than the limit was taken so a missing bound cannot hang
+// the test.
+type endlessPrompt struct{ taken int }
+
+func (p *endlessPrompt) Read(buf []byte) (int, error) {
+	if p.taken > 4*maxPromptBytes {
+		return 0, io.ErrNoProgress
+	}
+	for i := range buf {
+		buf[i] = 'x'
+	}
+	p.taken += len(buf)
+	return len(buf), nil
+}
+
+func TestReadPromptBytesStopsOneByteAfterTheLimit(t *testing.T) {
+	source := &endlessPrompt{}
+
+	_, err := readPromptBytes(source)
+
+	if !errors.Is(err, errPromptTooLarge) {
+		t.Errorf("err = %v, want the too-large error", err)
+	}
+	if source.taken > maxPromptBytes+1 {
+		t.Errorf("took %d bytes from the source, want at most %d", source.taken, maxPromptBytes+1)
+	}
 }

@@ -31,6 +31,18 @@ func launchExitCode(err error) int {
 	return 1
 }
 
+// readPromptBytes never takes more than one byte past the limit from source.
+func readPromptBytes(source io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(source, maxPromptBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("prompt file is unreadable: %w", err)
+	}
+	if len(raw) > maxPromptBytes {
+		return nil, errPromptTooLarge
+	}
+	return raw, nil
+}
+
 func launchPrompt(inline, file string) (string, error) {
 	prompt := inline
 	if file != "" {
@@ -39,12 +51,9 @@ func launchPrompt(inline, file string) (string, error) {
 			return "", fmt.Errorf("prompt file is unreadable: %w", err)
 		}
 		defer opened.Close()
-		raw, err := io.ReadAll(io.LimitReader(opened, maxPromptBytes+1))
+		raw, err := readPromptBytes(opened)
 		if err != nil {
-			return "", fmt.Errorf("prompt file is unreadable: %w", err)
-		}
-		if len(raw) > maxPromptBytes {
-			return "", errPromptTooLarge
+			return "", err
 		}
 		prompt = strings.TrimSpace(string(raw))
 		if prompt == "" {
@@ -87,6 +96,18 @@ func runLaunch(args []string) error {
 	fs.Parse(args)
 	if *accountID == "" || fs.NArg() != 0 {
 		return fmt.Errorf("%w: %s", errLaunchUsage, launchUsage)
+	}
+	// An empty value is what an unset variable in the caller's script looks
+	// like; dropping it would start a session without the prompt or the
+	// permission limit the caller meant to pass.
+	var emptyFlags []string
+	fs.Visit(func(f *flag.Flag) {
+		if f.Value.String() == "" {
+			emptyFlags = append(emptyFlags, "--"+f.Name)
+		}
+	})
+	if len(emptyFlags) > 0 {
+		return fmt.Errorf("%w: %s was given an empty value", errLaunchUsage, strings.Join(emptyFlags, ", "))
 	}
 	if *inlinePrompt != "" && *promptFile != "" {
 		return fmt.Errorf("%w: --prompt and --prompt-file cannot be used together", errLaunchUsage)

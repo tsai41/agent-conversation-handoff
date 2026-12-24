@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,6 +206,29 @@ func TestLaunchDirFallsBackToTheCurrentDirectory(t *testing.T) {
 	}
 }
 
+// The tests keep their own copy of the names LaunchNew must keep away from
+// the provider CLI, so dropping one from the production list fails here.
+var (
+	wantClaudeIdentityEnv = []string{
+		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
+		"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+		"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+		"ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+	}
+	wantCodexIdentityEnv = []string{
+		"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+	}
+)
+
+func wantIdentityEnv(provider string) []string {
+	if provider == "claude" {
+		return wantClaudeIdentityEnv
+	}
+	return wantCodexIdentityEnv
+}
+
 // identityProbeScript stands in for claude and codex. Started as a session it
 // records where it ran and what identity it was given. For the status
 // subcommands it reports logged in only when an inherited credential is
@@ -223,11 +247,13 @@ fi
 {
   printf 'pwd=%%s\n' "$(pwd -P)"
   printf 'args=%%s\n' "$*"
+  printf 'HOME=%%s\n' "$HOME"
   for name in CLAUDE_CONFIG_DIR CODEX_HOME ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL OPENAI_API_KEY CODEX_ACCESS_TOKEN CODEX_API_KEY; do
     if [ -n "${!name+set}" ]; then printf '%%s=%%s\n' "$name" "${!name}"; else printf '%%s=<unset>\n' "$name"; fi
   done
   env | grep '^ACH_LAUNCH' || true
 } > "$record/launched"
+env | cut -d= -f1 > "$record/env-names"
 `, record)
 }
 
@@ -250,8 +276,17 @@ type launchNewCase struct {
 	provider string
 	// defaultHome launches the account whose home is $HOME/.claude.
 	defaultHome bool
-	// zshrc may use {wrong} for a directory that is not the account home.
-	zshrc            string
+	// zshrc may use {wrong} for a directory that is not the account home and
+	// {root} for the directory every fixture path lives under.
+	zshrc string
+	// exportAll makes the startup file export every identity name too.
+	exportAll bool
+	// inheritAll puts every identity name in the caller's environment.
+	inheritAll bool
+	// files are extra executables, keyed by path under {root}.
+	files map[string]string
+	// pty runs the launch with a terminal, as a pane does.
+	pty              bool
 	callerEnv        []string
 	removeAfterCheck bool
 	// wrapperScript replaces the claude on PATH with this script; the
@@ -260,6 +295,7 @@ type launchNewCase struct {
 }
 
 type launchNewResult struct {
+	root        string
 	accountHome string
 	dir         string
 	startedFrom string
@@ -267,6 +303,8 @@ type launchNewResult struct {
 	exitCode    int
 	// launched is nil when the provider CLI never ran.
 	launched map[string]string
+	// envNames are the variables the provider CLI was started with.
+	envNames []string
 }
 
 func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
@@ -283,6 +321,7 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 	zdotdir := filepath.Join(root, "zdotdir")
 	record := filepath.Join(root, "record")
 	result := launchNewResult{
+		root:        root,
 		accountHome: filepath.Join(home, ".account-2"),
 		dir:         filepath.Join(root, "project"),
 		startedFrom: filepath.Join(root, "started-from"),
@@ -309,12 +348,33 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 			t.Fatal(err)
 		}
 	}
-	zshrc := strings.ReplaceAll(tc.zshrc, "{wrong}", filepath.Join(root, "wrong"))
+	fill := strings.NewReplacer("{wrong}", filepath.Join(root, "wrong"), "{root}", root)
+	for path, content := range tc.files {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(fill.Replace(content)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zshrc := fill.Replace(tc.zshrc)
+	if tc.exportAll {
+		for _, name := range wantIdentityEnv(tc.provider) {
+			zshrc += "export " + name + "=fake-value-from-startup\n"
+		}
+	}
 	if err := os.WriteFile(filepath.Join(zdotdir, ".zshrc"), []byte(zshrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLaunchNew$")
+	if tc.pty {
+		if _, err := os.Stat("/usr/bin/script"); err != nil {
+			t.Skip("script(1) is not available to provide a terminal")
+		}
+		cmd = exec.Command("/usr/bin/script", "-q", "/dev/null", os.Args[0], "-test.run=^TestHelperLaunchNew$")
+	}
 	cmd.Dir = result.startedFrom
 	cmd.Env = append(os.Environ(),
 		"ACH_TEST_LAUNCH_NEW=1",
@@ -329,8 +389,15 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 		cmd.Env = append(cmd.Env, "ACH_TEST_REMOVE_AFTER_CHECK="+result.dir)
 	}
 	cmd.Env = append(cmd.Env, tc.callerEnv...)
+	if tc.inheritAll {
+		for _, name := range wantIdentityEnv(tc.provider) {
+			cmd.Env = append(cmd.Env, name+"=fake-value-for-test")
+		}
+	}
+	// With a terminal, script(1) sends everything to its standard output.
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
 	runErr := cmd.Run()
 	var exitErr *exec.ExitError
 	switch {
@@ -354,6 +421,11 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 		name, value, _ := strings.Cut(line, "=")
 		result.launched[name] = value
 	}
+	names, err := os.ReadFile(filepath.Join(record, "env-names"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.envNames = strings.Fields(string(names))
 	return result
 }
 
@@ -412,6 +484,26 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 			},
 		},
 		{
+			name:    "every claude identity variable inherited from the caller",
+			tc:      launchNewCase{provider: "claude", inheritAll: true},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name:    "every claude identity variable exported by a startup file",
+			tc:      launchNewCase{provider: "claude", exportAll: true},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name:    "every codex identity variable inherited from the caller",
+			tc:      launchNewCase{provider: "codex", inheritAll: true},
+			homeVar: "CODEX_HOME",
+		},
+		{
+			name:    "every codex identity variable exported by a startup file",
+			tc:      launchNewCase{provider: "codex", exportAll: true},
+			homeVar: "CODEX_HOME",
+		},
+		{
 			name: "an alias for the provider command is not applied",
 			tc: launchNewCase{
 				provider: "claude",
@@ -440,13 +532,11 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 			if got.launched["args"] != tt.wantArgs {
 				t.Errorf("provider args = %q, want %q", got.launched["args"], tt.wantArgs)
 			}
-			for _, name := range identityEnv(registry.Account{Provider: tt.tc.provider}) {
-				if value, recorded := got.launched[name]; recorded && value != "<unset>" {
+			for _, name := range got.envNames {
+				if slices.Contains(wantIdentityEnv(tt.tc.provider), name) {
 					t.Errorf("%s reached the provider CLI", name)
 				}
-			}
-			for name := range got.launched {
-				if strings.HasPrefix(name, "ACH_LAUNCH") {
+				if strings.HasPrefix(name, "ACH_LAUNCH") || strings.HasPrefix(name, "ach_") {
 					t.Errorf("%s leaked into the provider CLI", name)
 				}
 			}
@@ -558,7 +648,15 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "claude",
 				zshrc:    "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
 			},
-			wantStderr: "CLAUDE_CONFIG_DIR",
+			wantStderr: "ach: a shell startup file made CLAUDE_CONFIG_DIR read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "a startup file that locks the codex home",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "typeset -rx CODEX_HOME={wrong}\n",
+			},
+			wantStderr: "ach: a shell startup file made CODEX_HOME read-only, so the target account cannot be confirmed; nothing was started",
 		},
 		{
 			name: "the default home with a startup file that locks another account home",
@@ -567,7 +665,7 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				defaultHome: true,
 				zshrc:       "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
 			},
-			wantStderr: "CLAUDE_CONFIG_DIR",
+			wantStderr: "ach: a shell startup file made CLAUDE_CONFIG_DIR read-only, so the target account cannot be confirmed; nothing was started",
 		},
 		{
 			name: "a startup file that locks a key",
@@ -575,7 +673,26 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 				provider: "claude",
 				zshrc:    "typeset -rx ANTHROPIC_API_KEY=fake-key-from-startup\n",
 			},
-			wantStderr: "ANTHROPIC_API_KEY",
+			wantStderr: "ach: a shell startup file made ANTHROPIC_API_KEY read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "a function stop with a terminal and a job left running by a startup file",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "sleep 5 &\nclaude() { command claude \"$@\" }\n",
+				pty:      true,
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a removed working directory with a terminal and a job left running by a startup file",
+			tc: launchNewCase{
+				provider:         "claude",
+				zshrc:            "sleep 5 &\n",
+				removeAfterCheck: true,
+				pty:              true,
+			},
+			wantStderr: "ach: working directory is gone: ",
 		},
 		{
 			name:       "a working directory removed after the checks passed",
@@ -599,6 +716,78 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 			if strings.Contains(got.stderr, "fake-") {
 				t.Errorf("stderr shows a credential value:\n%s", got.stderr)
 			}
+		})
+	}
+}
+
+// These pin limits, not guarantees: each is a custom shell environment that
+// ach launch does not defend against. A case that starts failing means the
+// documented limit is out of date.
+func TestLaunchNewLimitsInACustomShellEnvironment(t *testing.T) {
+	tests := []struct {
+		name  string
+		tc    launchNewCase
+		check func(*testing.T, launchNewResult)
+	}{
+		{
+			name: "a startup file that changes HOME moves the default claude account",
+			tc:   launchNewCase{provider: "claude", defaultHome: true, zshrc: "export HOME={root}/other-home\n"},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["CLAUDE_CONFIG_DIR"] != "<unset>" || got.launched["HOME"] != filepath.Join(got.root, "other-home") {
+					t.Errorf("want CLAUDE_CONFIG_DIR unset under the startup file's HOME, got %v", got.launched)
+				}
+			},
+		},
+		{
+			name: "a chpwd hook moves the session after the directory was entered",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { [[ $PWD == {root}/started-from ]] || builtin cd -q {root}/started-from }\n",
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["pwd"] != got.startedFrom {
+					t.Errorf("want the hook's directory %q, got %q", got.startedFrom, got.launched["pwd"])
+				}
+			},
+		},
+		{
+			name: "a startup file that redefines builtin bypasses the script",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "export CLAUDE_CONFIG_DIR={wrong}\nbuiltin() { : }\n",
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["CLAUDE_CONFIG_DIR"] != filepath.Join(got.root, "wrong") {
+					t.Errorf("want the startup file's home, got %v", got.launched)
+				}
+			},
+		},
+		{
+			name: "a startup file that prepends to PATH starts another binary",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "path=({root}/other-bin $path)\n",
+				files:    map[string]string{"other-bin/claude": "#!/bin/sh\n: > {root}/record/other-binary\n"},
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if _, err := os.Stat(filepath.Join(got.root, "record", "other-binary")); err != nil || got.launched != nil {
+					t.Errorf("want only the other binary to run (stat err: %v), launched %v", err, got.launched)
+				}
+			},
+		},
+		{
+			name: "a startup file that exits ends the launch with its status",
+			tc:   launchNewCase{provider: "claude", zshrc: "exit 0\n"},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched != nil || got.exitCode != 0 {
+					t.Errorf("want nothing started and exit 0, got exit %d, launched %v", got.exitCode, got.launched)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check(t, runLaunchNew(t, tt.tc))
 		})
 	}
 }

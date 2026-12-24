@@ -148,11 +148,13 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 
 - `--account-id`：必填，用 `ach accounts list --registry <path>` 列出的帳號 ID。不會自動選帳號，找不到就停止。
 - `--cwd`：對話的工作目錄，省略時用目前目錄。目錄不存在或不是目錄時停止，不會改用其他目錄；檢查通過後目錄才消失也一樣停止。
-- `--prompt` 或 `--prompt-file`：第一句指令，二擇一，也可以都不給。多行內容請用 `--prompt-file`，省去 shell 引號問題。上限 64 KiB，以檔案原始大小計算（含頭尾空白），超過就停止。
+- `--prompt` 或 `--prompt-file`：第一句指令，二擇一，也可以都不給。多行內容請用 `--prompt-file`，省去 shell 引號問題。上限 64 KiB，以檔案原始大小計算（含頭尾空白），超過就停止。`--prompt-file` 請給一般檔案：沒有寫入端的 FIFO 會讓讀取一直等下去。
 - `--permission-mode`：只給 Claude 帳號，可用 `acceptEdits`、`auto`、`dontAsk`、`manual`、`plan`。
 - `--sandbox`、`--ask-for-approval`：只給 Codex 帳號，分別可用 `read-only`、`workspace-write` 與 `on-request`、`never`。
 
-權限參數用在不對應的 provider，或值不在上列清單內，都會直接停止。關閉全部權限檢查的值（`bypassPermissions`、`danger-full-access`）不提供。
+權限參數用在不對應的 provider，或值不在上列清單內，都會直接停止。關閉全部權限檢查的值（`bypassPermissions`、`danger-full-access`）不提供。沒給權限參數時 `ach` 不會補預設值，由該帳號自己的設定決定：例如省略 `--sandbox`，Codex 就用帳號 `config.toml` 的 `sandbox_mode`。
+
+有給參數但值是空字串（腳本裡變數沒設定時常見，例如 `--prompt-file "$FILE"`）會當成呼叫錯誤停止，不會當作沒給。
 
 `--prompt-file` 只是換一種方式給內容：檔案內容和 `--prompt` 一樣會成為 provider CLI 的命令列參數，同一台機器上的 `ps` 看得到。敏感內容不要放進 prompt，改成一句短指令加上檔案路徑（例如「讀 `/path/to/task.md` 後照做」），讓對話自己去讀檔。
 
@@ -162,8 +164,8 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 
 環境裡的 API key、token 或雲端 provider 開關，優先順序高於帳號目錄裡的登入，會讓對話跑在別的身分上。`ach launch` 只在這一次啟動把它們拿掉，登入驗證和對話都只看指定帳號自己的登入，不改任何全域設定：
 
-- Claude：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN`、`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`、`ANTHROPIC_PROFILE`、`ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_CUSTOM_HEADERS`，以及 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_VERTEX`、`CLAUDE_CODE_USE_FOUNDRY`、`CLAUDE_CODE_USE_MANTLE`、`CLAUDE_CODE_USE_ANTHROPIC_AWS`、`CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`。
-- Codex：`CODEX_ACCESS_TOKEN`、`CODEX_API_KEY`、`OPENAI_API_KEY`。
+- Claude：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`、`CLAUDE_CODE_OAUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`、`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`、`ANTHROPIC_PROFILE`、`ANTHROPIC_CONFIG_DIR`、`ANTHROPIC_FEDERATION_RULE_ID`、`ANTHROPIC_ORGANIZATION_ID`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_CUSTOM_HEADERS`，以及 `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_VERTEX`、`CLAUDE_CODE_USE_FOUNDRY`、`CLAUDE_CODE_USE_MANTLE`、`CLAUDE_CODE_USE_ANTHROPIC_AWS`、`CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`。
+- Codex：`CODEX_ACCESS_TOKEN`、`CODEX_API_KEY`、`OPENAI_API_KEY`、`OPENAI_FEDERATION_RULE_ID`、`OPENAI_IDENTITY_TOKEN_FILE`。
 
 不論這些變數來自呼叫端的環境，還是 shell 啟動檔（`.zprofile`、`.zshrc`），都會被拿掉，並在 stderr 印出變數名稱（不印內容）。帳號目錄變數（`CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`）在啟動檔跑完後重設；預設的 `~/.claude` 帳號則是清除 `CLAUDE_CONFIG_DIR`。
 
@@ -176,11 +178,29 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 | `claude`／`codex` 有 alias | 啟動，alias 不套用 |
 | `claude`／`codex` 是 shell function，不論內容 | 停止，不啟動 |
 | 啟動檔把帳號目錄變數或上述變數設成唯讀 | 停止，不啟動 |
+| 啟動檔留下背景工作，且在終端機裡被停止 | 停止，結束碼仍不是 0 |
 | `PATH` 上的 `claude`／`codex` 是自行改環境的包裝腳本 | 偵測不到，照腳本的設定啟動 |
 
 shell function 一律停止，是因為 function 可以呼叫其他 function、用 `local -x` 蓋過唯讀變數，或透過 `env` 帶入變數，`ach` 沒辦法確認它最後用哪個帳號。要用 `ach launch`，請把該 provider 的 function 包裝移除或改名；選單和其他入口仍照原樣套用包裝。對話裡若需要被拿掉的變數，請在對話開始後自行設定。
 
-以下 `ach` 管不到，也沒有測試涵蓋：帳號目錄設定檔裡的 `apiKeyHelper`、不在帳號目錄內的 Anthropic profile 與 gateway 登入、啟動檔設定的 `DEBUG` trap、啟動檔用 `hash` 改掉的指令路徑。第一次使用請在對話裡用 `/status` 確認帳號。
+`ach launch` 不替任意自訂的 shell 環境做防護。以下情況已知會發生，`ach` 不處理：
+
+- 啟動檔改了 `HOME`：預設的 Claude 帳號（`~/.claude`）由 `HOME` 決定，會跟著換成另一個目錄。
+- 啟動檔定義 `chpwd` hook：進入 `--cwd` 之後 hook 可以再切到別的目錄，對話就開在那裡。
+- 啟動檔把 `builtin` 重新定義成 function 或 alias：啟動腳本的檢查全部失效。
+- 啟動檔在 `PATH` 前面加目錄：登入驗證用的是呼叫端的 `PATH`，啟動用的是啟動檔跑完後的 `PATH`，兩者可能是不同的 `claude`／`codex`。
+- 啟動檔呼叫 `exit`：`ach launch` 以啟動檔給的結束碼結束（`exit 0` 就是 0），沒有啟動任何東西。
+- `PATH` 上的包裝腳本自行改環境（同上表最後一列）。
+
+以下也管不到，而且沒有測試涵蓋：
+
+- 設定檔的 `env` 區塊：Claude Code 會把 `settings.json` 的 `env` 寫進自己的環境並蓋過 shell 傳入的值，所以帳號目錄的 `settings.json`、專案的 `.claude/settings.json` 與 `.claude/settings.local.json` 都能把上面拿掉的變數設回來（專案與 local 設定不能設 `CLAUDE_CONFIG_DIR`）。用「共用設定」把 `settings.json` 連到多個帳號時，這個 `env` 也一起共用。
+- Codex 的 `config.toml`：`model_provider`、`model_providers.<id>.env_key`、`openai_base_url` 可以改掉使用的 provider、金鑰來源與端點；專案的 `.codex/config.toml` 只在信任該專案後載入，且其中的 `model_provider`、`openai_base_url` 會被忽略。
+- 帳號目錄設定檔裡的 `apiKeyHelper`、不在帳號目錄內的 Anthropic profile 與 gateway 登入。
+- 啟動檔設定的 `DEBUG` trap、用 `hash` 改掉的指令路徑。
+- 尚未確認是否影響身分、因此沒有拿掉的變數：`ANTHROPIC_UNIX_SOCKET`、`CLAUDE_CODE_USE_GATEWAY`、`CLAUDE_CODE_HOST_CREDS_FILE`、`CLAUDE_SECURESTORAGE_CONFIG_DIR`、`OPENAI_BASE_URL`。
+
+第一次使用請在對話裡用 `/status` 確認帳號。
 
 ## 對話快照
 
