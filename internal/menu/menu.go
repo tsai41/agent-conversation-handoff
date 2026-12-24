@@ -49,6 +49,19 @@ func (e *noMatchError) Error() string {
 
 func (e *noMatchError) Is(target error) bool { return target == errNoMatch }
 
+// targetAuthError is a handoff target that did not pass its login check.
+// The menu reopens the target picker on it, since logging in or picking
+// another account fixes it; the commands that take the target as an
+// argument exit with its message.
+type targetAuthError struct {
+	accountID string
+	label     string
+}
+
+func (e *targetAuthError) Error() string {
+	return fmt.Sprintf("target account is not authenticated: %s", e.accountID)
+}
+
 // warn reports a failed action the user can correct and retry from the same
 // menu, which stays open.
 func warn(err error) {
@@ -63,6 +76,11 @@ func warn(err error) {
 			msg += fmt.Sprintf("（無法搜尋：%s）", strings.Join(noMatch.unsearched, "；"))
 		}
 		fmt.Printf("提醒：%s。\n", msg)
+		return
+	}
+	var unauthenticated *targetAuthError
+	if errors.As(err, &unauthenticated) {
+		fmt.Printf("提醒：無法確認「%s」已登入。登入後再選一次，或改選其他帳號。\n", unauthenticated.label)
 		return
 	}
 	fmt.Printf("提醒：%v\n", err)
@@ -387,7 +405,7 @@ func RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project stri
 		fmt.Println("驗證目標帳號登入狀態...")
 	})
 	if err != nil || !authenticated {
-		return fmt.Errorf("target account is not authenticated: %s", targetID)
+		return &targetAuthError{accountID: targetID, label: accountLabels(r)[targetID]}
 	}
 	artifact, err := handoff.Create(sessionPath, project, source.Provider)
 	if err != nil {
@@ -423,7 +441,8 @@ func chooseSourceAccount(r registry.Registry, labels map[string]string) (string,
 // interactiveRegistryHandoff is a three-step wizard (source agent ->
 // conversation -> target agent). Backing out of a step returns to the step
 // before it rather than the whole flow, except at the first step: ESC
-// there is the flow's own cancellation, propagated to the caller.
+// there is the flow's own cancellation, propagated to the caller. A target
+// that fails its login check reopens the target step.
 func interactiveRegistryHandoff(registryPath, project string) error {
 	r, err := registry.Load(registryPath)
 	if err != nil {
@@ -496,7 +515,13 @@ func interactiveRegistryHandoff(registryPath, project string) error {
 				}
 				return err
 			}
-			return RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project, true)
+			err = RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project, true)
+			var unauthenticated *targetAuthError
+			if errors.As(err, &unauthenticated) {
+				warn(err)
+				continue
+			}
+			return err
 		}
 	}
 }
@@ -634,11 +659,19 @@ func manualIDHandoff(registryPath string, r registry.Registry, labels map[string
 	}
 
 	sourceID := chosen.accountID
-	targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceAccountCrumb(labels[sourceID]), crumbTarget))
-	if err != nil {
+	for {
+		targetID, err := chooseTargetExcluding(r, labels, sourceID, breadcrumb(crumbHandoff, sourceAccountCrumb(labels[sourceID]), crumbTarget))
+		if err != nil {
+			return err
+		}
+		err = finishManualHandoff(registryPath, sourceID, targetID, labels, chosen.match, project)
+		var unauthenticated *targetAuthError
+		if errors.As(err, &unauthenticated) {
+			warn(err)
+			continue
+		}
 		return err
 	}
-	return finishManualHandoff(registryPath, sourceID, targetID, labels, chosen.match, project)
 }
 
 func finishManualHandoff(registryPath, sourceID, targetID string, labels map[string]string, match session.Match, project string) error {

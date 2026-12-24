@@ -2254,3 +2254,150 @@ func TestQuickHandoffPickersDoNotClaimTheMainMenu(t *testing.T) {
 		t.Fatalf("expected no 主選單 in the ach h path bar, got argv: %s", argv)
 	}
 }
+
+// handoffFixture registers one Claude and one Codex account under home and
+// gives the Claude account one conversation in project.
+func handoffFixture(t *testing.T, home string) (registryPath, project, sessionPath string) {
+	t.Helper()
+	project = filepath.Join(home, "project")
+	claudeHome := filepath.Join(home, ".claude")
+	codexHome := filepath.Join(home, ".codex")
+	for _, dir := range []string{project, codexHome} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolvedProject, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionDir := filepath.Join(claudeHome, "projects", session.ClaudeProjectID(resolvedProject))
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaa-1111-4222-8333-44444444abcd"
+	sessionPath = filepath.Join(sessionDir, id+".jsonl")
+	content := fmt.Sprintf(`{"type":"user","sessionId":%q,"message":{"content":"continue this"}}`+"\n", id)
+	if err := os.WriteFile(sessionPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registryPath = filepath.Join(home, "accounts.json")
+	writeRegistry(t, registryPath, claudeHome, codexHome)
+	writeScript(t, filepath.Join(home, "bin", "claude"), "#!/usr/bin/env bash\nexit 0\n")
+	return registryPath, project, sessionPath
+}
+
+// codexLoggedInAfterFirstCheck fakes a Codex CLI whose first login check
+// fails and whose later ones pass, as when the user logs in from another
+// terminal in between. It returns the file a launch writes its argv to.
+func codexLoggedInAfterFirstCheck(t *testing.T, home string) string {
+	t.Helper()
+	launched := filepath.Join(home, "launched")
+	writeScript(t, filepath.Join(home, "bin", "codex"), fmt.Sprintf(`#!/usr/bin/env bash
+if [ "$1 $2" = 'login status' ]; then
+  if [ -e %[1]q ]; then exit 0; fi
+  : > %[1]q
+  exit 1
+fi
+printf '%%s' "$*" > %[2]q
+`, filepath.Join(home, "checked-once"), launched))
+	return launched
+}
+
+const loggedOutCodex = "#!/usr/bin/env bash\nexit 1\n"
+
+func TestHandoffToLoggedOutTargetReopensTheTargetPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	launched := codexLoggedInAfterFirstCheck(t, home)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), key("codex-1"), key("codex-1"))
+
+	stdout, stderr, err := runMenu(t, registryPath, project, "")
+	if err != nil {
+		t.Fatalf("expected the menu to stay open after a logged-out target, got: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "提醒：無法確認「Codex」已登入。") {
+		t.Fatalf("expected a reminder naming the logged-out target, got: %s", stdout)
+	}
+	if targetAgain := callFile(t, calls, "argv-4"); !strings.Contains(targetAgain, "--header=主選單 > 接手對話 > 來源帳號：Claude > 目標帳號") {
+		t.Fatalf("expected the target picker to reopen, got argv: %s", targetAgain)
+	}
+	if _, err := os.Stat(launched); err != nil {
+		t.Fatalf("expected the retry after logging in to launch the target: %v", err)
+	}
+}
+
+func TestHandoffByTypedIDToLoggedOutTargetReopensTheTargetPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, _ := handoffFixture(t, home)
+	launched := codexLoggedInAfterFirstCheck(t, home)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), typed("aaaaaaaa"), key("codex-1"), key("codex-1"))
+
+	stdout, stderr, err := runMenu(t, registryPath, project, "")
+	if err != nil {
+		t.Fatalf("expected the menu to stay open after a logged-out target, got: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "提醒：無法確認「Codex」已登入。") {
+		t.Fatalf("expected a reminder naming the logged-out target, got: %s", stdout)
+	}
+	if targetAgain := callFile(t, calls, "argv-4"); !strings.Contains(targetAgain, "--header=主選單 > 接手對話 > 來源帳號：Claude > 目標帳號") {
+		t.Fatalf("expected the target picker to reopen, got argv: %s", targetAgain)
+	}
+	if _, err := os.Stat(launched); err != nil {
+		t.Fatalf("expected the retry after logging in to launch the target: %v", err)
+	}
+}
+
+func TestHandoffEscAfterLoggedOutTargetReturnsToSessionPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+
+	calls := fakeFzf(t, home, key("handoff"), key("claude-1"), row(sessionPath), key("codex-1"), cancel())
+
+	if _, stderr, err := runMenu(t, registryPath, project, ""); err != nil {
+		t.Fatalf("menu run failed: %v\nstderr: %s", err, stderr)
+	}
+	if sessionAgain := callFile(t, calls, "rows-5"); !strings.Contains(sessionAgain, "aaaaaaaa…abcd") {
+		t.Fatalf("expected ESC at the reopened target picker to return to the session picker, got: %s", sessionAgain)
+	}
+}
+
+func TestRegistryHandoffToLoggedOutTargetKeepsItsError(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, sessionPath := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+
+	err := RegistryHandoff(registryPath, "claude-1", "codex-1", sessionPath, project, false)
+	if err == nil || err.Error() != "target account is not authenticated: codex-1" {
+		t.Fatalf("expected the unchanged not-authenticated error, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(project, ".agent-handoffs")); statErr == nil {
+		t.Fatal("expected no snapshot to be written for a logged-out target")
+	}
+}
+
+func TestQuickHandoffToLoggedOutTargetFailsWithoutAPicker(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	registryPath, project, _ := handoffFixture(t, home)
+	writeScript(t, filepath.Join(home, "bin", "codex"), loggedOutCodex)
+	calls := fakeFzf(t, home)
+
+	_, stderr, err := runQuickHandoff(t, registryPath, "aaaaaaaa", project)
+	if err == nil {
+		t.Fatal("expected quick handoff to a logged-out target to exit non-zero")
+	}
+	if !strings.Contains(stderr, "target account is not authenticated: codex-1") {
+		t.Fatalf("expected the unchanged not-authenticated error, got stderr: %s", stderr)
+	}
+	if _, statErr := os.Stat(filepath.Join(calls, "rows-0")); statErr == nil {
+		t.Fatal("expected no picker to open")
+	}
+}
