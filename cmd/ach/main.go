@@ -122,6 +122,12 @@ func main() {
 			fail(err)
 		}
 
+	case "launch":
+		if err := runLaunch(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+			os.Exit(launchExitCode(err))
+		}
+
 	case "usage":
 		if len(args) < 1 || args[0] != "record" {
 			fail(fmt.Errorf("usage: ach usage record [--usage-dir dir] < statusline.json"))

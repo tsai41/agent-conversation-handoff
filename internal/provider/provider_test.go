@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -198,6 +201,661 @@ func TestLaunchDirFallsBackToTheCurrentDirectory(t *testing.T) {
 			got, err := launchDir(tt.dir)
 			if err != nil || got != tt.want {
 				t.Fatalf("got %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+// The tests keep their own copy of the names LaunchNew must keep away from
+// the provider CLI, so dropping one from the production list fails here.
+var (
+	wantClaudeIdentityEnv = []string{
+		"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE",
+		"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+		"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+		"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+		"ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+	}
+	wantCodexIdentityEnv = []string{
+		"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+	}
+)
+
+func wantIdentityEnv(provider string) []string {
+	if provider == "claude" {
+		return wantClaudeIdentityEnv
+	}
+	return wantCodexIdentityEnv
+}
+
+// identityProbeScript stands in for claude and codex. Started as a session it
+// records where it ran and what identity it was given. For the status
+// subcommands it reports logged in only when an inherited credential is
+// present, the way the real claude does on a home with no login.
+func identityProbeScript(record string) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+record=%q
+if [ "$1 $2" = 'auth status' ]; then
+  [ -n "$ANTHROPIC_API_KEY" ] && exit 0
+  exit 1
+fi
+if [ "$1 $2" = 'login status' ]; then
+  [ -n "$CODEX_ACCESS_TOKEN" ] && exit 0
+  exit 1
+fi
+{
+  printf 'pwd=%%s\n' "$(pwd -P)"
+  printf 'args=%%s\n' "$*"
+  printf 'HOME=%%s\n' "$HOME"
+  for name in CLAUDE_CONFIG_DIR CODEX_HOME ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL OPENAI_API_KEY CODEX_ACCESS_TOKEN CODEX_API_KEY; do
+    if [ -n "${!name+set}" ]; then printf '%%s=%%s\n' "$name" "${!name}"; else printf '%%s=<unset>\n' "$name"; fi
+  done
+  env | grep '^ACH_LAUNCH' || true
+} > "$record/launched"
+env | cut -d= -f1 > "$record/env-names"
+`, record)
+}
+
+// TestHelperLaunchNew is the child half of runLaunchNew: LaunchNew replaces
+// the process, so it cannot run inside the test itself.
+func TestHelperLaunchNew(t *testing.T) {
+	if os.Getenv("ACH_TEST_LAUNCH_NEW") != "1" {
+		return
+	}
+	if dir := os.Getenv("ACH_TEST_REMOVE_AFTER_CHECK"); dir != "" {
+		afterNewSessionCheck = func() { os.RemoveAll(dir) }
+	}
+	account := registry.Account{ID: os.Getenv("ACH_TEST_PROVIDER") + "-1", Provider: os.Getenv("ACH_TEST_PROVIDER"), Number: 1, Home: os.Getenv("ACH_TEST_ACCOUNT_HOME")}
+	err := LaunchNew(account, NewSession{Dir: os.Getenv("ACH_TEST_DIR")})
+	fmt.Fprintln(os.Stderr, "LaunchNew returned:", err)
+	os.Exit(3)
+}
+
+type launchNewCase struct {
+	provider string
+	// defaultHome launches the account whose home is $HOME/.claude.
+	defaultHome bool
+	// zshrc may use {wrong} for a directory that is not the account home and
+	// {root} for the directory every fixture path lives under.
+	zshrc string
+	// exportAll makes the startup file export every identity name too.
+	exportAll bool
+	// inheritAll puts every identity name in the caller's environment.
+	inheritAll bool
+	// files are extra executables, keyed by path under {root}.
+	files map[string]string
+	// pty runs the launch with a terminal, as a pane does.
+	pty              bool
+	callerEnv        []string
+	removeAfterCheck bool
+	// wrapperScript replaces the claude on PATH with this script; the
+	// recording fake stays reachable as claude-real.
+	wrapperScript string
+}
+
+type launchNewResult struct {
+	root        string
+	accountHome string
+	dir         string
+	startedFrom string
+	stderr      string
+	exitCode    int
+	// launched is nil when the provider CLI never ran.
+	launched map[string]string
+	// envNames are the variables the provider CLI was started with.
+	envNames []string
+}
+
+func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
+	t.Helper()
+	if _, err := exec.LookPath("zsh"); err != nil {
+		t.Skip("zsh is not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	fakeBin := filepath.Join(root, "bin")
+	zdotdir := filepath.Join(root, "zdotdir")
+	record := filepath.Join(root, "record")
+	result := launchNewResult{
+		root:        root,
+		accountHome: filepath.Join(home, ".account-2"),
+		dir:         filepath.Join(root, "project"),
+		startedFrom: filepath.Join(root, "started-from"),
+	}
+	if tc.defaultHome {
+		result.accountHome = filepath.Join(home, ".claude")
+	}
+	for _, dir := range []string{fakeBin, zdotdir, record, result.accountHome, result.dir, result.startedFrom} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"claude", "codex"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte(identityProbeScript(record)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tc.wrapperScript != "" {
+		if err := os.Rename(filepath.Join(fakeBin, "claude"), filepath.Join(fakeBin, "claude-real")); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := strings.ReplaceAll(tc.wrapperScript, "{wrong}", filepath.Join(root, "wrong"))
+		if err := os.WriteFile(filepath.Join(fakeBin, "claude"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fill := strings.NewReplacer("{wrong}", filepath.Join(root, "wrong"), "{root}", root)
+	for path, content := range tc.files {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(fill.Replace(content)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	zshrc := fill.Replace(tc.zshrc)
+	if tc.exportAll {
+		for _, name := range wantIdentityEnv(tc.provider) {
+			zshrc += "export " + name + "=fake-value-from-startup\n"
+		}
+	}
+	if err := os.WriteFile(filepath.Join(zdotdir, ".zshrc"), []byte(zshrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLaunchNew$")
+	if tc.pty {
+		if _, err := os.Stat("/usr/bin/script"); err != nil {
+			t.Skip("script(1) is not available to provide a terminal")
+		}
+		cmd = exec.Command("/usr/bin/script", "-q", "/dev/null", os.Args[0], "-test.run=^TestHelperLaunchNew$")
+	}
+	cmd.Dir = result.startedFrom
+	cmd.Env = append(os.Environ(),
+		"ACH_TEST_LAUNCH_NEW=1",
+		"ACH_TEST_PROVIDER="+tc.provider,
+		"ACH_TEST_ACCOUNT_HOME="+result.accountHome,
+		"ACH_TEST_DIR="+result.dir,
+		"HOME="+home,
+		"ZDOTDIR="+zdotdir,
+		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	if tc.removeAfterCheck {
+		cmd.Env = append(cmd.Env, "ACH_TEST_REMOVE_AFTER_CHECK="+result.dir)
+	}
+	cmd.Env = append(cmd.Env, tc.callerEnv...)
+	if tc.inheritAll {
+		for _, name := range wantIdentityEnv(tc.provider) {
+			cmd.Env = append(cmd.Env, name+"=fake-value-for-test")
+		}
+	}
+	// With a terminal, script(1) sends everything to its standard output.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
+	runErr := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case runErr == nil:
+	case errors.As(runErr, &exitErr):
+		result.exitCode = exitErr.ExitCode()
+	default:
+		t.Fatalf("could not run the helper: %v", runErr)
+	}
+	result.stderr = stderr.String()
+
+	raw, err := os.ReadFile(filepath.Join(record, "launched"))
+	if os.IsNotExist(err) {
+		return result
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.launched = map[string]string{}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		name, value, _ := strings.Cut(line, "=")
+		result.launched[name] = value
+	}
+	names, err := os.ReadFile(filepath.Join(record, "env-names"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.envNames = strings.Fields(string(names))
+	return result
+}
+
+func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T) {
+	tests := []struct {
+		name       string
+		tc         launchNewCase
+		homeVar    string
+		wantUnset  bool
+		wantArgs   string
+		wantStderr []string
+	}{
+		{
+			name: "credentials inherited from the caller",
+			tc: launchNewCase{
+				provider: "claude",
+				callerEnv: []string{
+					"CLAUDE_CONFIG_DIR=/caller-home", "ANTHROPIC_API_KEY=fake-key-for-test", "ANTHROPIC_AUTH_TOKEN=fake-token-for-test",
+					"CLAUDE_CODE_USE_BEDROCK=1", "CLAUDE_CODE_OAUTH_TOKEN=fake-oauth-for-test", "ANTHROPIC_BASE_URL=https://fake.invalid",
+				},
+			},
+			homeVar:    "CLAUDE_CONFIG_DIR",
+			wantStderr: []string{"ach: ignoring CLAUDE_CODE_USE_BEDROCK, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_BASE_URL for this launch; claude-1 uses the login stored in its own home"},
+		},
+		{
+			name: "a startup file that switches account and exports a key",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "export CLAUDE_CONFIG_DIR={wrong}\nexport ANTHROPIC_API_KEY=fake-key-from-startup\ncd /\n",
+			},
+			homeVar:    "CLAUDE_CONFIG_DIR",
+			wantStderr: []string{"ach: ignoring ANTHROPIC_API_KEY set by a shell startup file"},
+		},
+		{
+			name: "the default claude home with a startup file that names another",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "export CLAUDE_CONFIG_DIR={wrong}\n",
+				callerEnv:   []string{"CLAUDE_CONFIG_DIR=/caller-home"},
+			},
+			homeVar:   "CLAUDE_CONFIG_DIR",
+			wantUnset: true,
+		},
+		{
+			name: "codex with an inherited key and a startup file that switches account",
+			tc: launchNewCase{
+				provider:  "codex",
+				zshrc:     "export CODEX_HOME={wrong}\nexport CODEX_ACCESS_TOKEN=fake-token-from-startup\n",
+				callerEnv: []string{"OPENAI_API_KEY=fake-key-for-test", "CODEX_API_KEY=fake-key-for-test"},
+			},
+			homeVar: "CODEX_HOME",
+			wantStderr: []string{
+				"ach: ignoring CODEX_API_KEY, OPENAI_API_KEY for this launch; codex-1 uses the login stored in its own home",
+				"ach: ignoring CODEX_ACCESS_TOKEN set by a shell startup file",
+			},
+		},
+		{
+			name:    "every claude identity variable inherited from the caller",
+			tc:      launchNewCase{provider: "claude", inheritAll: true},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name:    "every claude identity variable exported by a startup file",
+			tc:      launchNewCase{provider: "claude", exportAll: true},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name:    "every codex identity variable inherited from the caller",
+			tc:      launchNewCase{provider: "codex", inheritAll: true},
+			homeVar: "CODEX_HOME",
+		},
+		{
+			name:    "every codex identity variable exported by a startup file",
+			tc:      launchNewCase{provider: "codex", exportAll: true},
+			homeVar: "CODEX_HOME",
+		},
+		{
+			name: "an alias for the provider command is not applied",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "alias claude='CLAUDE_CONFIG_DIR={wrong} ANTHROPIC_API_KEY=fake-key-from-alias claude --from-alias'\n",
+			},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runLaunchNew(t, tt.tc)
+
+			if got.exitCode != 0 || got.launched == nil {
+				t.Fatalf("the provider CLI was not launched (exit %d):\n%s", got.exitCode, got.stderr)
+			}
+			wantHome := got.accountHome
+			if tt.wantUnset {
+				wantHome = "<unset>"
+			}
+			if home := got.launched[tt.homeVar]; home != wantHome {
+				t.Errorf("%s = %q, want %q", tt.homeVar, home, wantHome)
+			}
+			if got.launched["pwd"] != got.dir {
+				t.Errorf("working directory = %q, want %q", got.launched["pwd"], got.dir)
+			}
+			if got.launched["args"] != tt.wantArgs {
+				t.Errorf("provider args = %q, want %q", got.launched["args"], tt.wantArgs)
+			}
+			for _, name := range got.envNames {
+				if slices.Contains(wantIdentityEnv(tt.tc.provider), name) {
+					t.Errorf("%s reached the provider CLI", name)
+				}
+				if strings.HasPrefix(name, "ACH_LAUNCH") || strings.HasPrefix(name, "ach_") {
+					t.Errorf("%s leaked into the provider CLI", name)
+				}
+			}
+			for _, want := range tt.wantStderr {
+				if !strings.Contains(got.stderr, want) {
+					t.Errorf("stderr does not contain %q:\n%s", want, got.stderr)
+				}
+			}
+			if strings.Contains(got.stderr, "fake-") {
+				t.Errorf("stderr shows a credential value:\n%s", got.stderr)
+			}
+		})
+	}
+}
+
+func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
+	const claudeFunction = "ach: claude is a shell function here, so the target account cannot be confirmed; nothing was started"
+	const codexFunction = "ach: codex is a shell function here, so the target account cannot be confirmed; nothing was started"
+	tests := []struct {
+		name       string
+		tc         launchNewCase
+		wantStderr string
+	}{
+		{
+			name: "a wrapper function that picks its own account home",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "claude() { CLAUDE_CONFIG_DIR={wrong} command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a wrapper function that passes a key through env",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "claude() { env ANTHROPIC_API_KEY=fake-key-from-wrapper claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a codex wrapper function that picks its own home",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "codex() { CODEX_HOME={wrong} command codex \"$@\" }\n",
+			},
+			wantStderr: codexFunction,
+		},
+		{
+			name: "a wrapper whose helper function switches the account home",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "pick_account() { export CLAUDE_CONFIG_DIR={wrong} }\nclaude() { pick_account && command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "the default home with a wrapper whose helper function names another home",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "pick_account() { export CLAUDE_CONFIG_DIR={wrong} }\nclaude() { pick_account; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a wrapper whose helper function shadows the locked account home",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "run_as_other() { local -x CLAUDE_CONFIG_DIR={wrong}; command claude \"$@\" }\nclaude() { run_as_other \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a wrapper whose helper function exports a key again",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "load_key() { export ANTHROPIC_API_KEY=fake-key-from-helper }\nclaude() { load_key; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "the default home with a wrapper whose helper function exports a key again",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "load_key() { export ANTHROPIC_API_KEY=fake-key-from-helper }\nclaude() { load_key; command claude \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a codex wrapper whose helper function exports a token again",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "load_token() { export CODEX_ACCESS_TOKEN=fake-token-from-helper }\ncodex() { load_token; command codex \"$@\" }\n",
+			},
+			wantStderr: codexFunction,
+		},
+		{
+			name: "a wrapper function that leaves the identity alone",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "claude() { command claude --add-dir /extra \"$@\" }\n",
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a startup file that locks another account home",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
+			},
+			wantStderr: "ach: a shell startup file made CLAUDE_CONFIG_DIR read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "a startup file that locks the codex home",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "typeset -rx CODEX_HOME={wrong}\n",
+			},
+			wantStderr: "ach: a shell startup file made CODEX_HOME read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "the default home with a startup file that locks another account home",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "typeset -rx CLAUDE_CONFIG_DIR={wrong}\n",
+			},
+			wantStderr: "ach: a shell startup file made CLAUDE_CONFIG_DIR read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "a startup file that locks a key",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "typeset -rx ANTHROPIC_API_KEY=fake-key-from-startup\n",
+			},
+			wantStderr: "ach: a shell startup file made ANTHROPIC_API_KEY read-only, so the target account cannot be confirmed; nothing was started",
+		},
+		{
+			name: "a function stop with a terminal and a job left running by a startup file",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "sleep 5 &\nclaude() { command claude \"$@\" }\n",
+				pty:      true,
+			},
+			wantStderr: claudeFunction,
+		},
+		{
+			name: "a removed working directory with a terminal and a job left running by a startup file",
+			tc: launchNewCase{
+				provider:         "claude",
+				zshrc:            "sleep 5 &\n",
+				removeAfterCheck: true,
+				pty:              true,
+			},
+			wantStderr: "ach: working directory is gone: ",
+		},
+		{
+			name:       "a working directory removed after the checks passed",
+			tc:         launchNewCase{provider: "claude", removeAfterCheck: true},
+			wantStderr: "ach: working directory is gone: ",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runLaunchNew(t, tt.tc)
+
+			if got.launched != nil {
+				t.Errorf("the provider CLI was launched anyway: %v", got.launched)
+			}
+			if got.exitCode == 0 {
+				t.Errorf("want a non-zero exit, got 0")
+			}
+			if !strings.Contains(got.stderr, tt.wantStderr) {
+				t.Errorf("stderr does not contain %q:\n%s", tt.wantStderr, got.stderr)
+			}
+			if strings.Contains(got.stderr, "fake-") {
+				t.Errorf("stderr shows a credential value:\n%s", got.stderr)
+			}
+		})
+	}
+}
+
+// These pin limits, not guarantees: each is a custom shell environment that
+// ach launch does not defend against. A case that starts failing means the
+// documented limit is out of date.
+func TestLaunchNewLimitsInACustomShellEnvironment(t *testing.T) {
+	tests := []struct {
+		name  string
+		tc    launchNewCase
+		check func(*testing.T, launchNewResult)
+	}{
+		{
+			name: "a startup file that changes HOME moves the default claude account",
+			tc:   launchNewCase{provider: "claude", defaultHome: true, zshrc: "export HOME={root}/other-home\n"},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["CLAUDE_CONFIG_DIR"] != "<unset>" || got.launched["HOME"] != filepath.Join(got.root, "other-home") {
+					t.Errorf("want CLAUDE_CONFIG_DIR unset under the startup file's HOME, got %v", got.launched)
+				}
+			},
+		},
+		{
+			name: "a chpwd hook moves the session after the directory was entered",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { [[ $PWD == {root}/started-from ]] || builtin cd -q {root}/started-from }\n",
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["pwd"] != got.startedFrom {
+					t.Errorf("want the hook's directory %q, got %q", got.startedFrom, got.launched["pwd"])
+				}
+			},
+		},
+		{
+			name: "a startup file that redefines builtin bypasses the script",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "export CLAUDE_CONFIG_DIR={wrong}\nbuiltin() { : }\n",
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched["CLAUDE_CONFIG_DIR"] != filepath.Join(got.root, "wrong") {
+					t.Errorf("want the startup file's home, got %v", got.launched)
+				}
+			},
+		},
+		{
+			name: "a startup file that prepends to PATH starts another binary",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "path=({root}/other-bin $path)\n",
+				files:    map[string]string{"other-bin/claude": "#!/bin/sh\n: > {root}/record/other-binary\n"},
+			},
+			check: func(t *testing.T, got launchNewResult) {
+				if _, err := os.Stat(filepath.Join(got.root, "record", "other-binary")); err != nil || got.launched != nil {
+					t.Errorf("want only the other binary to run (stat err: %v), launched %v", err, got.launched)
+				}
+			},
+		},
+		{
+			name: "a startup file that exits ends the launch with its status",
+			tc:   launchNewCase{provider: "claude", zshrc: "exit 0\n"},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched != nil || got.exitCode != 0 {
+					t.Errorf("want nothing started and exit 0, got exit %d, launched %v", got.exitCode, got.launched)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check(t, runLaunchNew(t, tt.tc))
+		})
+	}
+}
+
+// This pins a limit, not a guarantee: ach hands the right environment to
+// whatever "claude" is on PATH and cannot see what a wrapper script does next.
+func TestLaunchNewCannotSeeInsideAWrapperScriptOnPath(t *testing.T) {
+	got := runLaunchNew(t, launchNewCase{
+		provider:      "claude",
+		wrapperScript: "#!/usr/bin/env bash\nCLAUDE_CONFIG_DIR={wrong} ANTHROPIC_API_KEY=fake-key-from-script exec claude-real \"$@\"\n",
+	})
+
+	if got.exitCode != 0 || got.launched == nil {
+		t.Fatalf("the wrapper script was not run (exit %d):\n%s", got.exitCode, got.stderr)
+	}
+	if got.launched["CLAUDE_CONFIG_DIR"] == got.accountHome || got.launched["ANTHROPIC_API_KEY"] == "<unset>" {
+		t.Errorf("the wrapper script's changes did not reach the provider CLI, so the documented limit is out of date: %v", got.launched)
+	}
+}
+
+func TestResumeDirectoryStillFallsBackWhereANewSessionDirectoryDoesNot(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "gone")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resumeDir, err := launchDir(gone)
+	if err != nil || resumeDir != cwd {
+		t.Errorf("launchDir = %q, %v; want the current directory %q", resumeDir, err, cwd)
+	}
+	if newDir, err := newSessionDir(gone); err == nil {
+		t.Errorf("newSessionDir = %q, want an error", newDir)
+	}
+}
+
+func TestNewSessionAuthStatusIgnoresInheritedCredentials(t *testing.T) {
+	home := t.TempDir()
+	fakeBin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"claude", "codex"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte(identityProbeScript(home)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ANTHROPIC_API_KEY", "fake-key-for-test")
+	t.Setenv("CODEX_ACCESS_TOKEN", "fake-token-for-test")
+
+	tests := []struct {
+		name    string
+		account registry.Account
+	}{
+		{"claude", registry.Account{ID: "claude-2", Provider: "claude", Number: 2, Home: filepath.Join(home, ".claude-2")}},
+		{"codex", registry.Account{ID: "codex-1", Provider: "codex", Number: 1, Home: filepath.Join(home, ".codex")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inherited, err := AuthStatus(tt.account)
+			if err != nil || !inherited {
+				t.Fatalf("AuthStatus = %v, %v; the existing check keeps the caller's environment", inherited, err)
+			}
+			authenticated, err := NewSessionAuthStatus(tt.account)
+			if err != nil || authenticated {
+				t.Errorf("NewSessionAuthStatus = %v, %v; an inherited credential is not the account's login", authenticated, err)
 			}
 		})
 	}
