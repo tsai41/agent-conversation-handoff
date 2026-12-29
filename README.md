@@ -148,11 +148,12 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 
 - `--account-id`：必填，用 `ach accounts list --registry <path>` 列出的帳號 ID。不會自動選帳號，找不到就停止。
 - `--cwd`：對話的工作目錄，省略時用目前目錄。目錄不存在或不是目錄時停止，不會改用其他目錄；檢查通過後目錄才消失也一樣停止。
+- `--name`：只給 Claude 帳號，這次對話的顯示名稱，原樣交給 `claude --name`，會出現在輸入框、`/resume` 清單和終端機標題。不能以 `-` 開頭，也不能含換行或其他控制字元。
 - `--prompt` 或 `--prompt-file`：第一句指令，二擇一，也可以都不給。多行內容請用 `--prompt-file`，省去 shell 引號問題。上限 64 KiB，以檔案原始大小計算（含頭尾空白），超過就停止。`--prompt-file` 請給一般檔案：沒有寫入端的 FIFO 會讓讀取一直等下去。
 - `--permission-mode`：只給 Claude 帳號，可用 `acceptEdits`、`auto`、`dontAsk`、`manual`、`plan`。
 - `--sandbox`、`--ask-for-approval`：只給 Codex 帳號，分別可用 `read-only`、`workspace-write` 與 `on-request`、`never`。
 
-權限參數用在不對應的 provider，或值不在上列清單內，都會直接停止。關閉全部權限檢查的值（`bypassPermissions`、`danger-full-access`）不提供。沒給權限參數時 `ach` 不會補預設值，由該帳號自己的設定決定：例如省略 `--sandbox`，Codex 就用帳號 `config.toml` 的 `sandbox_mode`。
+`--name` 或權限參數用在不對應的 provider，或值不符合上面的限制，都會直接停止。關閉全部權限檢查的值（`bypassPermissions`、`danger-full-access`）不提供。沒給權限參數時 `ach` 不會補預設值，由該帳號自己的設定決定：例如省略 `--sandbox`，Codex 就用帳號 `config.toml` 的 `sandbox_mode`。
 
 有給參數但值是空字串（腳本裡變數沒設定時常見，例如 `--prompt-file "$FILE"`）會當成呼叫錯誤停止，不會當作沒給。
 

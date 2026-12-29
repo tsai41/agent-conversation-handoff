@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/tsai41/agent-conversation-handoff/internal/registry"
 )
@@ -183,18 +184,20 @@ func LaunchSession(account registry.Account) error {
 	return launchThroughShell(account, cwd)
 }
 
-// NewSession is a fresh conversation to start on an account. The permission
-// fields carry the provider CLI's own values for the flag of the same name.
+// NewSession is a fresh conversation to start on an account. Name is the
+// display name the provider CLI shows for it. The permission fields carry the
+// provider CLI's own values for the flag of the same name.
 type NewSession struct {
 	Dir            string
 	Prompt         string
+	Name           string
 	PermissionMode string
 	Sandbox        string
 	AskForApproval string
 }
 
-// ErrInvalidOption marks a NewSession permission field the account's
-// provider does not have, or a value outside the allowlist.
+// ErrInvalidOption marks a NewSession option the account's provider does not
+// have, or a value it does not accept.
 var ErrInvalidOption = errors.New("invalid launch option")
 
 // Values that switch every permission check off (bypassPermissions,
@@ -205,16 +208,32 @@ var (
 	codexApprovalPolicies = []string{"on-request", "never"}
 )
 
+// checkSessionName refuses a name that a wrapper could read as an option, or
+// that could break out of the terminal title the provider CLI puts it in.
+func checkSessionName(name string) error {
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf(`%w: --name must not start with "-"; got %q`, ErrInvalidOption, name)
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%w: --name must not contain a control character or line break; got %q", ErrInvalidOption, name)
+	}
+	return nil
+}
+
 func newSessionArgs(account registry.Account, session NewSession) ([]string, error) {
 	options := []struct {
 		flag     string
 		provider string
-		allowed  []string
+		allowed  []string // nil for free text
 		value    string
 	}{
+		{"--name", "claude", nil, session.Name},
 		{"--permission-mode", "claude", claudePermissionModes, session.PermissionMode},
 		{"--sandbox", "codex", codexSandboxModes, session.Sandbox},
 		{"--ask-for-approval", "codex", codexApprovalPolicies, session.AskForApproval},
+	}
+	if err := checkSessionName(session.Name); err != nil {
+		return nil, err
 	}
 	var args []string
 	for _, option := range options {
@@ -225,7 +244,7 @@ func newSessionArgs(account registry.Account, session NewSession) ([]string, err
 			return nil, fmt.Errorf("%w: %s applies only to %s accounts; %s is a %s account", ErrInvalidOption,
 				option.flag, registry.ProviderNames[option.provider], account.ID, registry.ProviderNames[account.Provider])
 		}
-		if !slices.Contains(option.allowed, option.value) {
+		if option.allowed != nil && !slices.Contains(option.allowed, option.value) {
 			return nil, fmt.Errorf("%w: %s must be one of %s; got %q", ErrInvalidOption,
 				option.flag, strings.Join(option.allowed, ", "), option.value)
 		}

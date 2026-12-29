@@ -12,7 +12,7 @@ import (
 	"github.com/tsai41/agent-conversation-handoff/internal/registry"
 )
 
-const launchUsage = "usage: ach launch --account-id <id> [--cwd dir] [--prompt text | --prompt-file path] " +
+const launchUsage = "usage: ach launch --account-id <id> [--cwd dir] [--name name] [--prompt text | --prompt-file path] " +
 	"[--permission-mode mode] [--sandbox mode] [--ask-for-approval policy] [--registry path]"
 
 // The prompt reaches the provider CLI as one argument, and macOS caps the
@@ -88,6 +88,7 @@ func runLaunch(args []string) error {
 	registryPath := fs.String("registry", defaultRegistryPath(), "")
 	accountID := fs.String("account-id", "", "")
 	cwd := fs.String("cwd", ".", "")
+	name := fs.String("name", "", "")
 	inlinePrompt := fs.String("prompt", "", "")
 	promptFile := fs.String("prompt-file", "", "")
 	permissionMode := fs.String("permission-mode", "", "")
@@ -123,6 +124,7 @@ func runLaunch(args []string) error {
 	}
 	session := provider.NewSession{
 		Dir:            *cwd,
+		Name:           *name,
 		PermissionMode: *permissionMode,
 		Sandbox:        *sandbox,
 		AskForApproval: *askForApproval,

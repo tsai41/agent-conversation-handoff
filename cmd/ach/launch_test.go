@@ -195,6 +195,24 @@ func TestLaunchStartsAFreshConversationOnTheNamedAccount(t *testing.T) {
 			wantArgs:       []string{},
 		},
 		{
+			name:           "claude with a session name, a permission mode and a prompt",
+			args:           []string{"--account-id", "claude-2", "--prompt", "run the tests", "--permission-mode", "plan", "--name", "X Y"},
+			wantCommand:    "claude",
+			wantClaudeHome: func(f launchFixture) string { return f.customClaude },
+			wantCodexHome:  func(launchFixture) string { return "/wrong" },
+			wantDir:        func(f launchFixture, _ string) string { return f.project },
+			wantArgs:       []string{"--name", "X Y", "--permission-mode", "plan", "--", "run the tests"},
+		},
+		{
+			name:           "a session name with shell syntax, an inner dash and non-ASCII text stays literal",
+			args:           []string{"--account-id", "claude-2", "--name", "修正 api-v2 \"$HOME\" $(id); *"},
+			wantCommand:    "claude",
+			wantClaudeHome: func(f launchFixture) string { return f.customClaude },
+			wantCodexHome:  func(launchFixture) string { return "/wrong" },
+			wantDir:        func(f launchFixture, _ string) string { return f.project },
+			wantArgs:       []string{"--name", "修正 api-v2 \"$HOME\" $(id); *"},
+		},
+		{
 			name:           "codex with sandbox and approval policy and an inline prompt",
 			args:           []string{"--account-id", "codex-1", "--cwd", "{other}", "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--prompt", "run the tests"},
 			wantCommand:    "codex",
@@ -365,6 +383,30 @@ func TestLaunchFailsBeforeStartingTheProvider(t *testing.T) {
 			wantStderr:   "--permission-mode applies only to Claude accounts; codex-1 is a Codex account",
 		},
 		{
+			name:         "a session name on a codex account",
+			args:         []string{"--account-id", "codex-1", "--name", "X Y"},
+			wantExitCode: 2,
+			wantStderr:   "--name applies only to Claude accounts; codex-1 is a Codex account",
+		},
+		{
+			name:         "a session name that reads as an option",
+			args:         []string{"--account-id", "claude-2", "--name", "--resume"},
+			wantExitCode: 2,
+			wantStderr:   `--name must not start with "-"; got "--resume"`,
+		},
+		{
+			name:         "a session name with a line break",
+			args:         []string{"--account-id", "claude-2", "--name", "X\nY"},
+			wantExitCode: 2,
+			wantStderr:   "--name must not contain a control character or line break",
+		},
+		{
+			name:         "a session name with a terminal escape",
+			args:         []string{"--account-id", "claude-2", "--name", "X\x1b]0;Y\a"},
+			wantExitCode: 2,
+			wantStderr:   "--name must not contain a control character or line break",
+		},
+		{
 			name:         "a permission mode outside the allowlist",
 			args:         []string{"--account-id", "claude-2", "--permission-mode", "bypassPermissions"},
 			wantExitCode: 2,
@@ -439,6 +481,12 @@ func TestLaunchFailsBeforeStartingTheProvider(t *testing.T) {
 			args:         []string{"--account-id", "claude-2", "--permission-mode", ""},
 			wantExitCode: 2,
 			wantStderr:   "invalid launch call: --permission-mode was given an empty value",
+		},
+		{
+			name:         "an empty session name",
+			args:         []string{"--account-id", "claude-2", "--name", ""},
+			wantExitCode: 2,
+			wantStderr:   "invalid launch call: --name was given an empty value",
 		},
 		{
 			name:         "an empty sandbox mode",
