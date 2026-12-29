@@ -289,6 +289,8 @@ type launchNewCase struct {
 	pty              bool
 	callerEnv        []string
 	removeAfterCheck bool
+	// dirThroughLink names the working directory by a symlink to it.
+	dirThroughLink bool
 	// wrapperScript replaces the claude on PATH with this script; the
 	// recording fake stays reachable as claude-real.
 	wrapperScript string
@@ -368,6 +370,13 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 		t.Fatal(err)
 	}
 
+	launchDir := result.dir
+	if tc.dirThroughLink {
+		launchDir = filepath.Join(root, "project-link")
+		if err := os.Symlink(result.dir, launchDir); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperLaunchNew$")
 	if tc.pty {
 		if _, err := os.Stat("/usr/bin/script"); err != nil {
@@ -380,7 +389,7 @@ func runLaunchNew(t *testing.T, tc launchNewCase) launchNewResult {
 		"ACH_TEST_LAUNCH_NEW=1",
 		"ACH_TEST_PROVIDER="+tc.provider,
 		"ACH_TEST_ACCOUNT_HOME="+result.accountHome,
-		"ACH_TEST_DIR="+result.dir,
+		"ACH_TEST_DIR="+launchDir,
 		"HOME="+home,
 		"ZDOTDIR="+zdotdir,
 		"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -511,6 +520,49 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 			},
 			homeVar: "CLAUDE_CONFIG_DIR",
 		},
+		{
+			name:    "a working directory named by a symlink",
+			tc:      launchNewCase{provider: "claude", dirThroughLink: true},
+			homeVar: "CLAUDE_CONFIG_DIR",
+		},
+		{
+			name: "a chpwd hook that stays in the directory",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { print -r -- \"entered $PWD\" }\n",
+			},
+			homeVar:    "CLAUDE_CONFIG_DIR",
+			wantStderr: []string{"entered "},
+		},
+		{
+			name: "a chpwd hook with an ordinary error that stays in the directory",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { ls {root}/not-there; return 3 }\n",
+			},
+			homeVar:    "CLAUDE_CONFIG_DIR",
+			wantStderr: []string{"not-there"},
+		},
+		{
+			name: "the default claude home with HOME spelled through a symlink",
+			tc: launchNewCase{
+				provider:    "claude",
+				defaultHome: true,
+				zshrc:       "ln -s {root}/home {root}/home-link\nexport HOME={root}/home-link\n",
+			},
+			homeVar:   "CLAUDE_CONFIG_DIR",
+			wantUnset: true,
+		},
+		{
+			name:    "codex with a startup file that changes HOME",
+			tc:      launchNewCase{provider: "codex", zshrc: "export HOME={wrong}\n"},
+			homeVar: "CODEX_HOME",
+		},
+		{
+			name:    "codex with a caller that has no HOME",
+			tc:      launchNewCase{provider: "codex", callerEnv: []string{"HOME="}},
+			homeVar: "CODEX_HOME",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -555,6 +607,7 @@ func TestLaunchNewStartsOnTheNamedAccountWhateverTheEnvironmentSays(t *testing.T
 func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 	const claudeFunction = "ach: claude is a shell function here, so the target account cannot be confirmed; nothing was started"
 	const codexFunction = "ach: codex is a shell function here, so the target account cannot be confirmed; nothing was started"
+	const homeChanged = "ach: HOME is missing or is not the directory ach checked, so the target account cannot be confirmed; nothing was started"
 	tests := []struct {
 		name       string
 		tc         launchNewCase
@@ -699,6 +752,94 @@ func TestLaunchNewStopsWhenTheTargetCannotBeConfirmed(t *testing.T) {
 			tc:         launchNewCase{provider: "claude", removeAfterCheck: true},
 			wantStderr: "ach: working directory is gone: ",
 		},
+		{
+			name:       "the default home with a startup file that changes HOME",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "mkdir {root}/other-home\nexport HOME={root}/other-home\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "another claude home with a startup file that changes HOME",
+			tc:         launchNewCase{provider: "claude", zshrc: "mkdir {root}/other-home\nexport HOME={root}/other-home\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "the default home with a chpwd hook that changes HOME",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "chpwd() { export HOME={root}/started-from }\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "the default home with a startup file that unsets HOME",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "unset HOME\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "the default home with a startup file that empties HOME",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "export HOME=\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "the default home with a startup file that stops exporting HOME",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "typeset +x HOME\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "the default home with a chpwd hook that makes HOME relative",
+			tc:         launchNewCase{provider: "claude", defaultHome: true, zshrc: "chpwd() { export HOME=../home }\n"},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "a claude launch whose caller has a HOME that does not exist",
+			tc:         launchNewCase{provider: "claude", callerEnv: []string{"HOME=/ach-test-no-such-home"}},
+			wantStderr: homeChanged,
+		},
+		{
+			name:       "a chpwd hook that moves with a plain cd and calls itself until zsh gives up",
+			tc:         launchNewCase{provider: "claude", zshrc: "chpwd() { cd {root}/started-from }\n"},
+			wantStderr: "ach: a chpwd hook failed while entering ",
+		},
+		{
+			name:       "a self-calling chpwd hook with a terminal",
+			tc:         launchNewCase{provider: "claude", zshrc: "chpwd() { cd {root}/started-from }\n", pty: true},
+			wantStderr: "ach: a chpwd hook failed while entering ",
+		},
+		{
+			name:       "a chpwd hook that needs a variable that is not set",
+			tc:         launchNewCase{provider: "claude", zshrc: "chpwd() { : ${ACH_TEST_NOT_SET:?missing} }\n"},
+			wantStderr: "ach: a chpwd hook failed while entering ",
+		},
+		{
+			name: "a chpwd hook that moves to another directory",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { builtin cd -q {root}/started-from }\n",
+			},
+			wantStderr: "/started-from instead of ",
+		},
+		{
+			name: "a codex launch with a chpwd hook that moves to another directory",
+			tc: launchNewCase{
+				provider: "codex",
+				zshrc:    "chpwd() { builtin cd -q {root}/started-from }\n",
+			},
+			wantStderr: "/started-from instead of ",
+		},
+		{
+			name: "a chpwd hook that only changes PWD",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "chpwd() { PWD={root}/started-from }\n",
+			},
+			wantStderr: "/started-from instead of ",
+		},
+		{
+			name: "a moving chpwd hook with a terminal and a job left running by a startup file",
+			tc: launchNewCase{
+				provider: "claude",
+				zshrc:    "sleep 5 &\nchpwd() { builtin cd -q {root}/started-from }\n",
+				pty:      true,
+			},
+			wantStderr: "/started-from instead of ",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -730,27 +871,6 @@ func TestLaunchNewLimitsInACustomShellEnvironment(t *testing.T) {
 		check func(*testing.T, launchNewResult)
 	}{
 		{
-			name: "a startup file that changes HOME moves the default claude account",
-			tc:   launchNewCase{provider: "claude", defaultHome: true, zshrc: "export HOME={root}/other-home\n"},
-			check: func(t *testing.T, got launchNewResult) {
-				if got.launched["CLAUDE_CONFIG_DIR"] != "<unset>" || got.launched["HOME"] != filepath.Join(got.root, "other-home") {
-					t.Errorf("want CLAUDE_CONFIG_DIR unset under the startup file's HOME, got %v", got.launched)
-				}
-			},
-		},
-		{
-			name: "a chpwd hook moves the session after the directory was entered",
-			tc: launchNewCase{
-				provider: "claude",
-				zshrc:    "chpwd() { [[ $PWD == {root}/started-from ]] || builtin cd -q {root}/started-from }\n",
-			},
-			check: func(t *testing.T, got launchNewResult) {
-				if got.launched["pwd"] != got.startedFrom {
-					t.Errorf("want the hook's directory %q, got %q", got.startedFrom, got.launched["pwd"])
-				}
-			},
-		},
-		{
 			name: "a startup file that redefines builtin bypasses the script",
 			tc: launchNewCase{
 				provider: "claude",
@@ -778,6 +898,15 @@ func TestLaunchNewLimitsInACustomShellEnvironment(t *testing.T) {
 		{
 			name: "a startup file that exits ends the launch with its status",
 			tc:   launchNewCase{provider: "claude", zshrc: "exit 0\n"},
+			check: func(t *testing.T, got launchNewResult) {
+				if got.launched != nil || got.exitCode != 0 {
+					t.Errorf("want nothing started and exit 0, got exit %d, launched %v", got.exitCode, got.launched)
+				}
+			},
+		},
+		{
+			name: "a chpwd hook that exits ends the launch with its status",
+			tc:   launchNewCase{provider: "claude", zshrc: "chpwd() { exit 0 }\n"},
 			check: func(t *testing.T, got launchNewResult) {
 				if got.launched != nil || got.exitCode != 0 {
 					t.Errorf("want nothing started and exit 0, got exit %d, launched %v", got.exitCode, got.launched)

@@ -178,22 +178,28 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 | `claude`／`codex` 有 alias | 啟動，alias 不套用 |
 | `claude`／`codex` 是 shell function，不論內容 | 停止，不啟動 |
 | 啟動檔把帳號目錄變數或上述變數設成唯讀 | 停止，不啟動 |
+| 啟動檔或 `chpwd` hook 改掉、清空、`unset` 或不再匯出 `HOME`，目標是 Claude 帳號 | 停止，不啟動 |
+| `chpwd` hook 進入 `--cwd` 後又切到別的目錄，或改掉 `PWD` | 停止，不啟動 |
+| `chpwd` hook 發生讓 zsh 中止的錯誤，例如在 hook 裡直接 `cd` 造成無限遞迴 | 停止，不啟動 |
+| `HOME` 不是絕對路徑或目錄不存在，目標是 Claude 帳號 | 停止，不啟動 |
+| `HOME` 或 `--cwd` 換成指向同一個目錄的另一種寫法（例如 symlink） | 啟動 |
 | 啟動檔留下背景工作，且在終端機裡被停止 | 停止，結束碼仍不是 0 |
 | `PATH` 上的 `claude`／`codex` 是自行改環境的包裝腳本 | 偵測不到，照腳本的設定啟動 |
 
 shell function 一律停止，是因為 function 可以呼叫其他 function、用 `local -x` 蓋過唯讀變數，或透過 `env` 帶入變數，`ach` 沒辦法確認它最後用哪個帳號。要用 `ach launch`，請把該 provider 的 function 包裝移除或改名；選單和其他入口仍照原樣套用包裝。對話裡若需要被拿掉的變數，請在對話開始後自行設定。
 
+`HOME` 的檢查涵蓋所有 Claude 帳號：預設帳號（`~/.claude`）的目錄由 `HOME` 決定，其他帳號存在 macOS 鑰匙圈的登入也要靠 `HOME` 才找得到。Codex 帳號只看 `CODEX_HOME`，啟動檔改 `HOME` 不會停止。`ach` 不會替你把 `HOME` 或目錄改回來，請修正啟動檔後再執行。
+
 `ach launch` 不替任意自訂的 shell 環境做防護。以下情況已知會發生，`ach` 不處理：
 
-- 啟動檔改了 `HOME`：預設的 Claude 帳號（`~/.claude`）由 `HOME` 決定，會跟著換成另一個目錄。
-- 啟動檔定義 `chpwd` hook：進入 `--cwd` 之後 hook 可以再切到別的目錄，對話就開在那裡。
 - 啟動檔把 `builtin` 重新定義成 function 或 alias：啟動腳本的檢查全部失效。
 - 啟動檔在 `PATH` 前面加目錄：登入驗證用的是呼叫端的 `PATH`，啟動用的是啟動檔跑完後的 `PATH`，兩者可能是不同的 `claude`／`codex`。
-- 啟動檔呼叫 `exit`：`ach launch` 以啟動檔給的結束碼結束（`exit 0` 就是 0），沒有啟動任何東西。
+- 啟動檔或 `chpwd` hook 呼叫 `exit`：`ach launch` 以它給的結束碼結束（`exit 0` 就是 0），沒有啟動任何東西。
 - `PATH` 上的包裝腳本自行改環境（同上表最後一列）。
 
 以下也管不到，而且沒有測試涵蓋：
 
+- 登入已在伺服器端過期：登入驗證以 `claude auth status` 的結果為準，它可能仍回報已登入。這時對話會開在指定帳號上，但畫面顯示登入過期，要重新登入才能用。
 - 設定檔的 `env` 區塊：Claude Code 會把 `settings.json` 的 `env` 寫進自己的環境並蓋過 shell 傳入的值，所以帳號目錄的 `settings.json`、專案的 `.claude/settings.json` 與 `.claude/settings.local.json` 都能把上面拿掉的變數設回來（專案與 local 設定不能設 `CLAUDE_CONFIG_DIR`）。用「共用設定」把 `settings.json` 連到多個帳號時，這個 `env` 也一起共用。
 - Codex 的 `config.toml`：`model_provider`、`model_providers.<id>.env_key`、`openai_base_url` 可以改掉使用的 provider、金鑰來源與端點；專案的 `.codex/config.toml` 只在信任該專案後載入，且其中的 `model_provider`、`openai_base_url` 會被忽略。
 - 帳號目錄設定檔裡的 `apiKeyHelper`、不在帳號目錄內的 Anthropic profile 與 gateway 登入。

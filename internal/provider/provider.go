@@ -288,6 +288,14 @@ func newSessionEnvironment(account registry.Account) (env []string, dropped []st
 // read-only name with "local -x" or go through env, so nothing set here
 // holds once it runs. An external command runs with exactly this environment.
 //
+// A fatal error in a chpwd hook, such as one that calls itself without end,
+// would abort the script with status 0; the always block turns it into a stop.
+//
+// The directory and HOME are checked last, after cd has run any chpwd hook.
+// HOME matters to every Claude account: it locates the default account home,
+// and macOS finds the login keychain that holds the other logins through it.
+// Codex takes its home from CODEX_HOME alone.
+//
 // no_check_jobs comes first: with a terminal and a job left running by a
 // startup file, zsh otherwise refuses the first exit and ends with status 0.
 func newSessionShellArgs(providerCommand string, args ...string) []string {
@@ -296,7 +304,14 @@ ach_stop() {
   builtin print -u2 -r -- "ach: $1; nothing was started"
   builtin exit 1
 }
-builtin cd -- "$ACH_LAUNCH_CWD" || ach_stop "working directory is gone: $ACH_LAUNCH_CWD"
+{
+  builtin cd -- "$ACH_LAUNCH_CWD" || ach_stop "working directory is gone: $ACH_LAUNCH_CWD"
+} always {
+  if (( TRY_BLOCK_ERROR )); then
+    TRY_BLOCK_ERROR=0
+    ach_stop "a chpwd hook failed while entering $ACH_LAUNCH_CWD"
+  fi
+}
 ach_home_var=CODEX_HOME
 if [[ "$ACH_LAUNCH_PROVIDER" == "claude" ]]; then
   ach_home_var=CLAUDE_CONFIG_DIR
@@ -320,7 +335,13 @@ done
 if (( ${+functions[$1]} )); then
   ach_stop "$1 is a shell function here, so the target account cannot be confirmed"
 fi
-builtin unset ACH_LAUNCH_CWD ACH_LAUNCH_PROVIDER ACH_LAUNCH_HOME ACH_LAUNCH_DEFAULT_CLAUDE_HOME ACH_LAUNCH_IDENTITY_ENV ach_name ach_home_var
+if [[ ! ( . -ef "$ACH_LAUNCH_CWD" && "${PWD-}" -ef . ) ]]; then
+  ach_stop "a shell startup file or hook left the session in ${PWD-} instead of $ACH_LAUNCH_CWD"
+fi
+if [[ "$ACH_LAUNCH_PROVIDER" == "claude" && ! ( "${HOME-}" == /* && "${HOME-}" -ef "$ACH_LAUNCH_USER_HOME" && "${(t)HOME}" == *export* ) ]]; then
+  ach_stop "HOME is missing or is not the directory ach checked, so the target account cannot be confirmed"
+fi
+builtin unset ACH_LAUNCH_CWD ACH_LAUNCH_PROVIDER ACH_LAUNCH_HOME ACH_LAUNCH_DEFAULT_CLAUDE_HOME ACH_LAUNCH_IDENTITY_ENV ACH_LAUNCH_USER_HOME ach_name ach_home_var
 builtin unfunction ach_stop
 "$@"`
 	return append([]string{"zsh", "-lic", launchScript, "ach-launch", providerCommand}, args...)
@@ -378,6 +399,17 @@ func LaunchNew(account registry.Account, session NewSession) error {
 	}
 	if len(dropped) > 0 {
 		fmt.Fprintf(os.Stderr, "ach: ignoring %s for this launch; %s uses the login stored in its own home\n", strings.Join(dropped, ", "), account.ID)
+	}
+	if account.Provider == "claude" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		userHome, err = filepath.Abs(userHome)
+		if err != nil {
+			return err
+		}
+		env = setEnv(env, "ACH_LAUNCH_USER_HOME", userHome)
 	}
 	if afterNewSessionCheck != nil {
 		afterNewSessionCheck()
