@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/tsai41/agent-conversation-handoff/m
 ## 前置需求
 
 - macOS（arm64 或 amd64）。不支援 Linux，`install.sh` 在非 macOS 上會直接拒絕。
-- zsh。provider 一律透過 login zsh（`zsh -lic`）啟動，所以 `~/.zshrc` 裡替 `claude`、`codex` 設的 wrapper 或環境變數都會生效。只有 `CLAUDE_CONFIG_DIR` 與 `CODEX_HOME` 例外：ach 會在 `~/.zshrc` 跑完之後，依選定的帳號重新設定。
+- zsh。provider 一律透過 login zsh（`zsh -lic`）啟動，所以 `~/.zshrc` 裡替 `claude`、`codex` 設的 wrapper 或環境變數都會生效。只有 `CLAUDE_CONFIG_DIR` 與 `CODEX_HOME` 例外：ach 會在 `~/.zshrc` 跑完之後，依選定的帳號重新設定。`ach launch` 較嚴格，見「確保用的是指定帳號」。
 - `fzf`
 - `curl`（macOS 內建）；若已安裝並登入 `gh`，安裝腳本會改用 gh 下載 release（選用）
 - Claude Code CLI（`claude`）或 Codex CLI（`codex`）至少一個
@@ -148,6 +148,7 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 
 - `--account-id`：必填，用 `ach accounts list --registry <path>` 列出的帳號 ID。不會自動選帳號，找不到就停止。
 - `--cwd`：對話的工作目錄，省略時用目前目錄。目錄不存在或不是目錄時停止，不會改用其他目錄；檢查通過後目錄才消失也一樣停止。
+- `--registry`：帳號 registry 的路徑，省略時用預設位置。用 `accounts list` 查的若是別的 registry，這裡要帶同一個。
 - `--name`：只給 Claude 帳號，這次對話的顯示名稱，原樣交給 `claude --name`，會出現在輸入框、`/resume` 清單和終端機標題。不能以 `-` 開頭，也不能含換行或其他控制字元。
 - `--prompt` 或 `--prompt-file`：第一句指令，二擇一，也可以都不給。多行內容請用 `--prompt-file`，省去 shell 引號問題。上限 64 KiB，以檔案原始大小計算（含頭尾空白），超過就停止。`--prompt-file` 請給一般檔案：沒有寫入端的 FIFO 會讓讀取一直等下去。
 - `--permission-mode`：只給 Claude 帳號，可用 `acceptEdits`、`auto`、`dontAsk`、`manual`、`plan`。
@@ -160,6 +161,8 @@ ach launch --account-id claude-2 --cwd ~/work/project --prompt-file /tmp/task.tx
 `--prompt-file` 只是換一種方式給內容：檔案內容和 `--prompt` 一樣會成為 provider CLI 的命令列參數，同一台機器上的 `ps` 看得到。敏感內容不要放進 prompt，改成一句短指令加上檔案路徑（例如「讀 `/path/to/task.md` 後照做」），讓對話自己去讀檔。
 
 啟動前會用 provider 官方 CLI 即時驗證登入狀態，未登入就停止，請先從選單的帳號設定登入。這個入口不讀任何對話紀錄、不建立對話快照、不 `resume`，也不寫入 registry 或其他設定檔。
+
+結束碼：`2` 是呼叫方式有誤（參數錯誤或值不合），`1` 是其他原因而沒有啟動。成功時 `ach` 會直接變成 provider CLI，結束碼由它決定。
 
 ### 確保用的是指定帳號
 
@@ -267,7 +270,7 @@ input=$(cat); printf '%s' "$input" | ~/bin/ach usage record
 
 ## 設定檔位置
 
-帳號 registry 預設在 `~/.config/agent-conversation-handoff/accounts.json`，用量 snapshot 預設在同目錄的 `usage/`。設環境變數 `ACH_CONFIG_DIR` 可整個改放別處；`ach menu`（與直接執行 `ach` 相同）、`ach h`、`ach usage record` 與 `ach uninstall` 也接受 `--registry <路徑>`，`ach menu` 與 `ach usage record` 另有 `--usage-dir <目錄>`，優先於環境變數。
+帳號 registry 預設在 `~/.config/agent-conversation-handoff/accounts.json`，用量 snapshot 預設在同目錄的 `usage/`。設環境變數 `ACH_CONFIG_DIR` 可整個改放別處；`ach menu`（與直接執行 `ach` 相同）、`ach h`、`ach launch`、`ach usage record` 與 `ach uninstall` 也接受 `--registry <路徑>`，`ach menu` 與 `ach usage record` 另有 `--usage-dir <目錄>`，優先於環境變數。
 
 registry 寫入使用跨行程鎖與原子寫入，同時開多個 `ach` 不會互相覆蓋帳號異動。讀取時若 JSON 或結構損壞，工具會保留原檔、建立 `accounts.json.corrupt-<時間>` 備份並停止，不會自行覆寫重建。
 
