@@ -9,7 +9,7 @@
 curl -fsSL https://raw.githubusercontent.com/tsai41/agent-conversation-handoff/main/install.sh | bash
 ```
 
-接續對話是在目標帳號開新對話，不是跨帳號或跨工具 `resume`：來源 session 永遠只讀，目標帳號的新對話會讀取本機的完整對話快照（handoff artifact）。
+接續對話是在目標帳號開新對話，不是跨帳號或跨工具 `resume`：來源 session 永遠只讀，完整對話快照（handoff artifact）保留在本機；若來源已有有效的交接摘要，新對話優先讀摘要和後續差異，否則讀完整快照。
 
 輪替多個訂閱帳號是否符合各 provider 的服務條款，由使用者自行負責。
 
@@ -110,7 +110,7 @@ ach
 3. 選擇目標帳號。排除來源帳號本身，只列出 CLI 已安裝的。
 4. 使用 `claude auth status` 或 `codex login status` 驗證目標登入狀態（每個帳號快取 5 分鐘）。
 5. 驗證通過後才建立對話快照。
-6. 使用目標帳號開啟新對話並讀取對話快照。
+6. 使用目標帳號開啟新對話。若來源 Agent 已保存有效的交接摘要，ACH 會自動附上後續對話，只需查必要的完整快照；不需要手動指定文件。詳見 [交接摘要與增量接續](docs/checkpoint.md)。
 
 若目標未登入，流程會在建立對話快照前停止並提示先登入。同一帳號不能同時作為來源與目標。
 

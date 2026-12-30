@@ -389,16 +389,13 @@ func RegistryHandoff(registryPath, sourceID, targetID, sessionPath, project stri
 	if err != nil || !authenticated {
 		return fmt.Errorf("target account is not authenticated: %s", targetID)
 	}
-	artifact, err := handoff.Create(sessionPath, project, source.Provider)
+	artifact, err := handoff.CreateWithCheckpoint(sessionPath, project, source.Provider, handoff.CheckpointDir(registryPath))
 	if err != nil {
 		return err
 	}
 	fmt.Println(artifact)
 	if launch {
-		prompt := fmt.Sprintf(
-			"Read %s first. Use %s for complete history, then continue the user's work in this project.",
-			filepath.Join(artifact, "transcript.md"), filepath.Join(artifact, "source.jsonl"),
-		)
+		prompt := handoff.ContinuationPrompt(artifact)
 		return provider.Launch(target, prompt)
 	}
 	return nil

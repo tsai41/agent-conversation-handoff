@@ -28,13 +28,16 @@ func sha256Hex(data []byte) string {
 }
 
 func renderTranscript(raw []byte, sourceType string) string {
+	return renderTranscriptFrom(raw, sourceType, 0, fmt.Sprintf("%s Conversation Transcript", ProviderNames[sourceType]), "The complete source record is `source.jsonl` in this directory.")
+}
+
+func renderTranscriptFrom(raw []byte, sourceType string, startLine int, title, description string) string {
 	var sections []string
-	sections = append(sections, fmt.Sprintf("# %s Conversation Transcript", ProviderNames[sourceType]), "",
-		"The complete source record is `source.jsonl` in this directory.", "")
+	sections = append(sections, "# "+title, "", description, "")
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	lineNumber := 0
+	lineNumber := startLine
 	for scanner.Scan() {
 		lineNumber++
 		var entry map[string]any
@@ -82,6 +85,10 @@ func renderTranscript(raw []byte, sourceType string) string {
 // (source.jsonl, transcript.md, manifest.json) and returns its path.
 // The source file is only ever read, never modified.
 func Create(sourcePath, targetPath string, sourceType string) (string, error) {
+	return CreateWithCheckpoint(sourcePath, targetPath, sourceType, "")
+}
+
+func CreateWithCheckpoint(sourcePath, targetPath, sourceType, checkpointDir string) (string, error) {
 	source, err := filepath.Abs(sourcePath)
 	if err != nil {
 		return "", err
@@ -159,6 +166,17 @@ func Create(sourcePath, targetPath string, sourceType string) (string, error) {
 			"transcript.md": sha256Hex([]byte(transcript)),
 		},
 	}
+	if c := loadContinuation(checkpointDir, source, sourceType, raw); c != nil {
+		files := manifest["files"].(map[string]any)
+		for name, data := range map[string][]byte{"checkpoint.md": []byte(c.record.Summary), "delta.md": []byte(c.delta), "delta.jsonl": c.tail} {
+			if err := os.WriteFile(filepath.Join(temp, name), data, 0o600); err != nil {
+				return "", err
+			}
+			files[name] = sha256Hex(data)
+		}
+		manifest["checkpoint"] = map[string]any{"prefix_bytes": c.record.Anchor.PrefixBytes, "prefix_sha256": c.record.Anchor.PrefixSHA256, "summary_sha256": c.record.SummarySHA256, "delta_bytes": len(c.tail)}
+	}
+
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return "", err
