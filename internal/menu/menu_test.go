@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsai41/agent-conversation-handoff/internal/handoff"
 	"github.com/tsai41/agent-conversation-handoff/internal/registry"
 	"github.com/tsai41/agent-conversation-handoff/internal/session"
 	"github.com/tsai41/agent-conversation-handoff/internal/usage"
@@ -2252,5 +2253,76 @@ func TestQuickHandoffPickersDoNotClaimTheMainMenu(t *testing.T) {
 	}
 	if strings.Contains(argv, "主選單") {
 		t.Fatalf("expected no 主選單 in the ach h path bar, got argv: %s", argv)
+	}
+}
+
+func TestHandoffLaunchesWithCheckpointAndTail(t *testing.T) {
+	home := t.TempDir()
+	runWithFakePath(t, home)
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeHome := filepath.Join(home, ".claude")
+	codexHome := filepath.Join(home, ".codex")
+	resolvedProject, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionDir := filepath.Join(claudeHome, "projects", session.ClaudeProjectID(resolvedProject))
+	os.MkdirAll(sessionDir, 0o755)
+	os.MkdirAll(codexHome, 0o755)
+	id := "aaaaaaaa-1111-4222-8333-44444444abcd"
+	source := filepath.Join(sessionDir, id+".jsonl")
+	orig := fmt.Sprintf("{\"type\":\"user\",\"sessionId\":%q,\"message\":{\"content\":\"old task\"}}\n", id)
+	if err := os.WriteFile(source, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := filepath.Join(home, "accounts.json")
+	writeRegistry(t, reg, claudeHome, codexHome)
+	a, err := handoff.CaptureAnchor(source, "claude", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := filepath.Join(home, "anchor.json")
+	summary := filepath.Join(home, "summary.md")
+	if err := os.WriteFile(anchor, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(summary, []byte("Continue old task"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handoff.SaveCheckpoint(handoff.CheckpointDir(reg), anchor, summary); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, []byte(orig+"{\"type\":\"user\",\"message\":{\"content\":\"new decision\"}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeFzf(t, home, key("handoff"), key("claude-1"), row(source), key("codex-1"))
+	launched := filepath.Join(home, "launched")
+	writeScript(t, filepath.Join(home, "bin", "codex"), fmt.Sprintf("#!/usr/bin/env bash\nif [ \"$1 $2\" = 'login status' ]; then exit 0; fi\nprintf '%%s|%%s' \"$CODEX_HOME\" \"$*\" > %q\n", launched))
+	writeScript(t, filepath.Join(home, "bin", "claude"), "#!/usr/bin/env bash\nexit 0\n")
+	_, stderr, err := runMenu(t, reg, project, "")
+	if err != nil {
+		t.Fatalf("menu run failed: %v: %s", err, stderr)
+	}
+	b, err := os.ReadFile(launched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "checkpoint.md") || !strings.Contains(string(b), "delta.md") || strings.Contains(string(b), "transcript.md") {
+		t.Fatalf("wrong handoff prompt: %q", b)
+	}
+	files, err := filepath.Glob(filepath.Join(project, ".agent-handoffs", "*", "delta.md"))
+	if err != nil || len(files) != 1 {
+		t.Fatal("missing delta")
+	}
+	delta, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(delta), "new decision") || strings.Contains(string(delta), "old task") {
+		t.Fatalf("unexpected delta: %q %v", delta, err)
 	}
 }
