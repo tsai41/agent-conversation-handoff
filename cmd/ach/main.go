@@ -68,6 +68,11 @@ func main() {
 			fail(err)
 		}
 
+	case "checkpoint":
+		if err := checkpointCommand(args); err != nil {
+			fail(err)
+		}
+
 	case "create":
 		fs := flag.NewFlagSet("create", flag.ExitOnError)
 		source := fs.String("source", "", "")
