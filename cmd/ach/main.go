@@ -68,6 +68,11 @@ func main() {
 			fail(err)
 		}
 
+	case "checkpoint":
+		if err := checkpointCommand(args); err != nil {
+			fail(err)
+		}
+
 	case "create":
 		fs := flag.NewFlagSet("create", flag.ExitOnError)
 		source := fs.String("source", "", "")
@@ -120,6 +125,12 @@ func main() {
 		}
 		if err := menu.RegistryHandoff(*registryPath, *sourceID, *targetID, *sessionPath, cwd, !*noLaunch); err != nil {
 			fail(err)
+		}
+
+	case "launch":
+		if err := runLaunch(args); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+			os.Exit(launchExitCode(err))
 		}
 
 	case "usage":
