@@ -43,15 +43,17 @@ func saveAuthCache(path string, cache map[string]authCacheEntry) {
 
 // CachedAuthStatus is AuthStatus, but skips the provider CLI call (and its
 // possible network round-trip) when a check for this account already
-// succeeded or failed within the last AuthCacheTTL. When a cache hit isn't
-// available, onChecking (if non-nil) is called right before the real,
-// possibly-slow check starts, so callers can print a "still working" status
-// line at the right moment instead of going silent.
+// succeeded within the last AuthCacheTTL. A failed check is never reused:
+// the user fixes it by logging in, often outside ach, and the next check
+// has to see that. When a cache hit isn't available, onChecking (if
+// non-nil) is called right before the real, possibly-slow check starts, so
+// callers can print a "still working" status line at the right moment
+// instead of going silent.
 func CachedAuthStatus(registryPath string, account registry.Account, onChecking func()) (authenticated bool, err error) {
 	cachePath := authCachePath(registryPath)
 	cache := loadAuthCache(cachePath)
-	if entry, ok := cache[account.ID]; ok && time.Since(entry.CheckedAt) < AuthCacheTTL {
-		return entry.Authenticated, nil
+	if entry, ok := cache[account.ID]; ok && entry.Authenticated && time.Since(entry.CheckedAt) < AuthCacheTTL {
+		return true, nil
 	}
 	if onChecking != nil {
 		onChecking()
@@ -60,7 +62,10 @@ func CachedAuthStatus(registryPath string, account registry.Account, onChecking 
 	if err != nil {
 		return false, err
 	}
-	cache[account.ID] = authCacheEntry{Authenticated: authenticated, CheckedAt: time.Now()}
+	if !authenticated {
+		return false, nil
+	}
+	cache[account.ID] = authCacheEntry{Authenticated: true, CheckedAt: time.Now()}
 	saveAuthCache(cachePath, cache)
-	return authenticated, nil
+	return true, nil
 }

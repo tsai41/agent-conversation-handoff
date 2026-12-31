@@ -231,13 +231,17 @@ func windowBeats(a, b *Window) bool {
 
 // Row is one account's display cells. Label carries no archived suffix:
 // Archived is rendered as its own column in the table and as a suffix in the
-// stacked layout.
+// stacked layout. FiveHourShort and SevenDayShort are the window cells
+// without the reset time, for TableLines when the full ones are too wide.
 type Row struct {
-	Label     string
-	Archived  bool
-	FiveHour  string
-	SevenDay  string
-	Freshness string
+	ID            string
+	Label         string
+	Archived      bool
+	FiveHour      string
+	FiveHourShort string
+	SevenDay      string
+	SevenDayShort string
+	Freshness     string
 }
 
 const (
@@ -267,6 +271,7 @@ func BuildRows(r registry.Registry, matches map[string]Snapshot, now time.Time) 
 	for _, ar := range accountRows {
 		account := accounts[ar.ID]
 		row := Row{
+			ID:       ar.ID,
 			Label:    strings.TrimSuffix(ar.Label, registry.ArchivedSuffix),
 			Archived: account.Archived,
 		}
@@ -274,11 +279,13 @@ func BuildRows(r registry.Registry, matches map[string]Snapshot, now time.Time) 
 		switch {
 		case account.Provider == codexProvider:
 			row.FiveHour, row.SevenDay, row.Freshness = unsupportedText, unsupportedText, noData
+			row.FiveHourShort, row.SevenDayShort = unsupportedText, unsupportedText
 		case !ok:
 			row.FiveHour, row.SevenDay, row.Freshness = noData, noData, noSnapshotText
+			row.FiveHourShort, row.SevenDayShort = noData, noData
 		default:
-			row.FiveHour = windowText(snap.FiveHour, snap.CheckedAt, fiveHourWindow, now)
-			row.SevenDay = windowText(snap.SevenDay, snap.CheckedAt, sevenDayWindow, now)
+			row.FiveHourShort, row.FiveHour = windowText(snap.FiveHour, snap.CheckedAt, fiveHourWindow, now)
+			row.SevenDayShort, row.SevenDay = windowText(snap.SevenDay, snap.CheckedAt, sevenDayWindow, now)
 			row.Freshness = ageText(snap.CheckedAt, now)
 		}
 		rows = append(rows, row)
@@ -292,24 +299,26 @@ func BuildRows(r registry.Registry, matches map[string]Snapshot, now time.Time) 
 // before now shows only the reset, never the stale percentage, since real
 // usage is then almost certainly lower; when the snapshot carries no
 // resets_at at all, the window's nominal length still lets an old-enough
-// checkedAt say the same thing.
-func windowText(w *Window, checkedAt time.Time, length time.Duration, now time.Time) string {
+// checkedAt say the same thing. short is the same cell without the reset
+// time; the two differ only when there is one to show.
+func windowText(w *Window, checkedAt time.Time, length time.Duration, now time.Time) (short, full string) {
 	if !w.hasData() {
-		return noData
+		return noData, noData
 	}
 	if !w.checkedAt.IsZero() {
 		checkedAt = w.checkedAt
 	}
+	percentage := fmt.Sprintf("%.0f%%", *w.UsedPercentage)
 	if w.ResetsAt != nil {
 		if !w.ResetsAt.After(now) {
-			return resetText
+			return resetText, resetText
 		}
-		return fmt.Sprintf("%.0f%%  %s", *w.UsedPercentage, untilText(w.ResetsAt.Sub(now)))
+		return percentage, percentage + "  " + untilText(w.ResetsAt.Sub(now))
 	}
 	if now.Sub(checkedAt) >= length {
-		return resetText
+		return resetText, resetText
 	}
-	return fmt.Sprintf("%.0f%%", *w.UsedPercentage)
+	return percentage, percentage
 }
 
 // untilText words a positive duration as a coarse "reset in" phrase, rounding
@@ -395,6 +404,34 @@ func padRight(s string, width int) string {
 // by display width, so CJK text lines up; tabwriter counts bytes and cannot.
 // The status column is left out unless some row is archived.
 func Fprint(w io.Writer, rows []Row, width int) {
+	lines, total := tableLines(rows, false)
+	if total > width {
+		fprintStacked(w, rows)
+		return
+	}
+	for _, line := range lines {
+		fmt.Fprintln(w, line)
+	}
+}
+
+// TableLines is the table of Fprint as separate lines, for a caller that
+// shows one account per line and so cannot use the stacked layout: header
+// holds the column titles and lines one entry per row, in order. When the
+// table is wider than width, the window cells lose their reset times; fits
+// is false when that is still too wide.
+func TableLines(rows []Row, width int) (header string, lines []string, fits bool) {
+	for _, short := range []bool{false, true} {
+		if table, total := tableLines(rows, short); total <= width {
+			return table[0], table[1:], true
+		}
+	}
+	return "", nil, false
+}
+
+// tableLines pads the cells into aligned columns, titles first, and reports
+// the width of the widest line. short selects the window cells without
+// reset times.
+func tableLines(rows []Row, short bool) (lines []string, total int) {
 	showStatus := slices.ContainsFunc(rows, func(r Row) bool { return r.Archived })
 	toCells := func(fields ...string) []string {
 		if !showStatus {
@@ -409,7 +446,11 @@ func Fprint(w io.Writer, rows []Row, width int) {
 		if row.Archived {
 			status = archivedText
 		}
-		cells = append(cells, toCells(row.Label, status, row.FiveHour, row.SevenDay, row.Freshness))
+		fiveHour, sevenDay := row.FiveHour, row.SevenDay
+		if short {
+			fiveHour, sevenDay = row.FiveHourShort, row.SevenDayShort
+		}
+		cells = append(cells, toCells(row.Label, status, fiveHour, sevenDay, row.Freshness))
 	}
 	colWidths := make([]int, len(cells[0]))
 	for _, line := range cells {
@@ -417,22 +458,20 @@ func Fprint(w io.Writer, rows []Row, width int) {
 			colWidths[i] = max(colWidths[i], displayWidth(cell))
 		}
 	}
-	total := columnGap * (len(colWidths) - 1)
+	total = columnGap * (len(colWidths) - 1)
 	for _, cw := range colWidths {
 		total += cw
 	}
-	if total > width {
-		fprintStacked(w, rows)
-		return
-	}
 	gap := strings.Repeat(" ", columnGap)
+	lines = make([]string, 0, len(cells))
 	for _, line := range cells {
 		out := make([]string, len(line))
 		for i, cell := range line {
 			out[i] = padRight(cell, colWidths[i])
 		}
-		fmt.Fprintln(w, strings.TrimRight(strings.Join(out, gap), " "))
+		lines = append(lines, strings.TrimRight(strings.Join(out, gap), " "))
 	}
+	return lines, total
 }
 
 func fprintStacked(w io.Writer, rows []Row) {
